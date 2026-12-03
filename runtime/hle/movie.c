@@ -16,7 +16,9 @@
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 #include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -121,6 +123,14 @@ HLE_FUNC("_ZNK5movie9MediaData9FindInt32EPKcPi", md_find_int32) {
         g_movie_queried_nv12_stride = true;
     for (int i = 0; i < m->n; i++)
         if (!m->e[i].is_str && !strcmp(m->e[i].key, k)) { *(int32_t *)(uintptr_t)c->x[2] = (int32_t)m->e[i].ival; c->x[0] = 1; return; }
+    c->x[0] = 0;
+}
+HLE_FUNC("_ZNK5movie9MediaData9FindInt64EPKcPl", md_find_int64) {
+    MediaData *m = md(c->x[0]);
+    const char *k = movie_ptr_ok(c->x[1]) ? (const char *)(uintptr_t)c->x[1] : NULL;
+    if (!m || !k || !movie_ptr_ok(c->x[2])) { c->x[0] = 0; return; }
+    for (int i = 0; i < m->n; i++)
+        if (!m->e[i].is_str && !strcmp(m->e[i].key, k)) { *(int64_t *)(uintptr_t)c->x[2] = m->e[i].ival; c->x[0] = 1; return; }
     c->x[0] = 0;
 }
 HLE_FUNC("_ZNK5movie9MediaData10FindStringEPKcPS2_", md_find_string) {
@@ -267,14 +277,125 @@ static void signal_guest_event(Cpu *c, uint64_t event) {
 static void ok(Cpu *c) { c->x[0] = 0; }
 
 // ------------------------------------------------------------------ Extractor
+extern bool fs_romfs_find(bool dlc, const char *rel, uint64_t *off_out, uint64_t *size_out);
+extern ssize_t fs_romfs_pread(bool dlc, uint64_t off, void *dst, size_t n);
+
+typedef struct {
+    bool dlc;
+    uint64_t base_off;
+    uint64_t size;
+    int64_t pos;
+} RomfsAvio;
+
 typedef struct {
     AVFormatContext *fmt;
+    AVIOContext *avio;
+    RomfsAvio *romfs_io;
     int map[16], ntracks;  // exposed track -> stream
     uint64_t selected;  // bitmask of streams
     AVPacket *pkt;
     bool have_pkt, eof;
     bool skippable;  // the launch opening (forced on the first launch, no save yet): A / B / + ends it
 } Extractor;
+
+static bool str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (!strncasecmp(p, needle, nl)) return true;
+    }
+    return false;
+}
+
+static bool has_movie_ext(const char *name) {
+    if (!name) return false;
+    size_t n = strlen(name);
+    return (n >= 5 && !strcasecmp(name + n - 5, ".webm")) ||
+           (n >= 4 && !strcasecmp(name + n - 4, ".mp4"));
+}
+
+static int romfs_avio_read(void *opaque, uint8_t *buf, int buf_size) {
+    RomfsAvio *r = (RomfsAvio *)opaque;
+    if (!r || buf_size <= 0) return AVERROR_EOF;
+    if (r->pos < 0 || (uint64_t)r->pos >= r->size) return AVERROR_EOF;
+    uint64_t avail = r->size - (uint64_t)r->pos;
+    size_t to_read = (uint64_t)buf_size < avail ? (size_t)buf_size : (size_t)avail;
+    ssize_t n = fs_romfs_pread(r->dlc, r->base_off + (uint64_t)r->pos, buf, to_read);
+    if (n <= 0) return AVERROR_EOF;
+    r->pos += n;
+    return (int)n;
+}
+
+static int64_t romfs_avio_seek(void *opaque, int64_t offset, int whence) {
+    RomfsAvio *r = (RomfsAvio *)opaque;
+    if (!r) return AVERROR(EINVAL);
+    int w = whence & ~AVSEEK_FORCE;
+    if (w == AVSEEK_SIZE) return (int64_t)r->size;
+    int64_t next = r->pos;
+    if (w == SEEK_SET) next = offset;
+    else if (w == SEEK_CUR) next += offset;
+    else if (w == SEEK_END) next = (int64_t)r->size + offset;
+    else return AVERROR(EINVAL);
+    if (next < 0) return AVERROR(EINVAL);
+    if ((uint64_t)next > r->size) next = (int64_t)r->size;
+    r->pos = next;
+    return next;
+}
+
+static void ex_close_input(Extractor *e) {
+    if (!e) return;
+    if (e->fmt) avformat_close_input(&e->fmt);
+    if (e->avio) {
+        av_freep(&e->avio->buffer);
+        avio_context_free(&e->avio);
+    }
+    free(e->romfs_io);
+    e->romfs_io = NULL;
+    av_packet_free(&e->pkt);
+    e->have_pkt = false;
+    e->eof = false;
+    e->selected = 0;
+    e->ntracks = 0;
+}
+
+static bool ex_open_romfs(Extractor *e, bool dlc, const char *rel) {
+    uint64_t off = 0, sz = 0;
+    if (!fs_romfs_find(dlc, rel, &off, &sz)) return false;
+    RomfsAvio *rio = calloc(1, sizeof *rio);
+    unsigned char *iobuf = av_malloc(65536);
+    if (!rio || !iobuf) {
+        free(rio);
+        av_free(iobuf);
+        return false;
+    }
+    rio->dlc = dlc;
+    rio->base_off = off;
+    rio->size = sz;
+    AVIOContext *avio = avio_alloc_context(iobuf, 65536, 0, rio, romfs_avio_read, NULL, romfs_avio_seek);
+    if (!avio) {
+        free(rio);
+        av_free(iobuf);
+        return false;
+    }
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!fmt) {
+        av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        free(rio);
+        return false;
+    }
+    fmt->pb = avio;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    e->romfs_io = rio;
+    e->avio = avio;
+    e->fmt = fmt;
+    if (avformat_open_input(&e->fmt, rel, NULL, NULL) < 0 || avformat_find_stream_info(e->fmt, NULL) < 0) {
+        ex_close_input(e);
+        return false;
+    }
+    LOG("[movie] opened from %s: %s (%llu bytes)\n", dlc ? "aoc.bin" : "romfs", rel, (unsigned long long)sz);
+    return true;
+}
 
 static bool g_skip_held;           // ex_fill: A / B held at the last look
 static double g_skip_pressed_at;    // when they were pressed (0 = not yet)
@@ -317,15 +438,18 @@ static void ex_fill(Extractor *e) {
 
 static void ex_set_data_source(Cpu *c) {
     Extractor *e = self_state(c);
+    if (!e) { c->x[0] = 1; return; }
+    ex_close_input(e);
     const char *path = (const char *)(uintptr_t)c->x[2];
     // "content://Movie/Demo101_0.webm" -> extracted/romfs/Movie/Demo101_0.webm (any "<mount>:/" or "<mount>://")
     const char *rel = path && strstr(path, ":/") ? strstr(path, ":/") + 2 : path;
     while (rel && *rel == '/') rel++;
+    bool is_dlc = path && !strncmp(path, "aoc:", 4);
     char host[1024];
     snprintf(host, sizeof host, "%s/%s", g_romfs_dir, rel ? rel : "");
     {   // the DLC's ("aoc:/Movie/..."): loose beside its data image (services/fs.c fs_aoc_image: <dir>/aoc.bin -> <dir>/romfs)
         extern const char *fs_aoc_image(void);
-        const char *aoc = path && !strncmp(path, "aoc:", 4) ? fs_aoc_image() : NULL;
+        const char *aoc = is_dlc ? fs_aoc_image() : NULL;
         const char *slash = aoc ? strrchr(aoc, '/') : NULL;
         if (slash) snprintf(host, sizeof host, "%.*s/romfs/%s", (int)(slash - aoc), aoc, rel ? rel : "");
     }
@@ -345,17 +469,20 @@ static void ex_set_data_source(Cpu *c) {
         if (dir) closedir(dir);
     }
     bool stand_in = false;
-    if (avformat_open_input(&e->fmt, host, NULL, NULL) < 0 || avformat_find_stream_info(e->fmt, NULL) < 0) {
+    bool opened = (avformat_open_input(&e->fmt, host, NULL, NULL) >= 0 && avformat_find_stream_info(e->fmt, NULL) >= 0);
+    if (!opened) {
+        if (e->fmt) avformat_close_input(&e->fmt);
+        if (rel && *rel) opened = ex_open_romfs(e, is_dlc, rel);
+    }
+    if (!opened) {
         // A movie that isn't there crashed the game (#113: the Zora's Domain cutscene, a dump used in place): an
         // error, or no video track (tried: a null object at +0x188), are things it never sees on the Switch. In its
         // place, another movie of the same folder from its last moments: a video track that ends at once.
-        if (e->fmt) avformat_close_input(&e->fmt);
         char *slash = strrchr(host, '/');
         DIR *dir = NULL;
         if (slash) { *slash = 0; dir = opendir(host); *slash = '/'; }
         for (struct dirent *de; dir && (de = readdir(dir));) {
-            size_t n = strlen(de->d_name);
-            if (n < 5 || strcasecmp(de->d_name + n - 5, ".webm")) continue;
+            if (!has_movie_ext(de->d_name)) continue;
             char other[1024];
             snprintf(other, sizeof other, "%.*s/%s", (int)(slash - host), host, de->d_name);
             if (avformat_open_input(&e->fmt, other, NULL, NULL) >= 0 && avformat_find_stream_info(e->fmt, NULL) >= 0) {
@@ -375,7 +502,7 @@ static void ex_set_data_source(Cpu *c) {
     e->pkt = av_packet_alloc();
     e->ntracks = 0;
     // the opening at launch can always be skipped (with no save yet the game forces it)
-    e->skippable = rel && strstr(rel, "movie/opening.webm");
+    e->skippable = rel && (str_contains_ci(rel, "movie/opening.webm") || str_contains_ci(rel, "movie/opening.mp4"));
     if (e->skippable) g_skip_pressed_at = 0;  // (a press that ended the title's attract replay isn't for this one)
     for (unsigned i = 0; i < e->fmt->nb_streams && e->ntracks < 16; i++)
         if (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
@@ -416,10 +543,12 @@ static void ex_get_track_config(Cpu *c) {
         md_set_int(m, "height", p->height);
         int fps = s->avg_frame_rate.den ? s->avg_frame_rate.num / s->avg_frame_rate.den : 30;
         md_set_int(m, "frame-rate", fps ? fps : 30);
+        md_set_int(m, "max-input-size", 4 << 20);
     } else {
         md_set_str(m, "mime", p->codec_id == AV_CODEC_ID_VORBIS ? "audio/vorbis" : "audio/mp4a-latm");
         md_set_int(m, "sample-rate", p->sample_rate);
         md_set_int(m, "channel-count", p->ch_layout.nb_channels);
+        md_set_int(m, "max-input-size", 256 << 10);
     }
     if (e->fmt->duration > 0) md_set_int(m, "durationUs", e->fmt->duration);
     c->x[0] = 0;
@@ -507,8 +636,10 @@ static void movie_track(int kind, void *p, bool add) {
 
 static void ex_dtor(Cpu *c) {
     Extractor *e = self_state(c);
-    if (e && e->fmt) avformat_close_input(&e->fmt);
-    if (e) movie_track(0, e, false);
+    if (e) {
+        ex_close_input(e);
+        movie_track(0, e, false);
+    }
     c->x[0] = 0;
 }
 
@@ -786,29 +917,44 @@ static bool emit_frame(Decoder *d, AVFrame *f, int64_t time, uint32_t flags) {
     } else if (d->video) {
         int h = d->height, w = d->width, uv_off = d->stride * ((h + 15) & ~15);
         for (int y = 0; y < h; y++) memcpy(o + y * d->stride, f->data[0] + y * f->linesize[0], w);
-        for (int y = 0; y < h / 2; y++) {  // interleave U and V into NV12
-            uint8_t *uv = o + uv_off + y * d->stride;
-            const uint8_t *u = f->data[1] + y * f->linesize[1], *v = f->data[2] + y * f->linesize[2];
-            for (int x = 0; x < w / 2; x++) { uv[2 * x] = u[x]; uv[2 * x + 1] = v[x]; }
+        if (f->format == AV_PIX_FMT_NV12 && f->data[1]) {
+            for (int y = 0; y < h / 2; y++) memcpy(o + uv_off + y * d->stride, f->data[1] + y * f->linesize[1], w);
+        } else if (f->data[1] && f->data[2]) {
+            for (int y = 0; y < h / 2; y++) {  // interleave U and V into NV12
+                uint8_t *uv = o + uv_off + y * d->stride;
+                const uint8_t *u = f->data[1] + y * f->linesize[1], *v = f->data[2] + y * f->linesize[2];
+                for (int x = 0; x < w / 2; x++) { uv[2 * x] = u[x]; uv[2 * x + 1] = v[x]; }
+            }
         }
         size = (uint32_t)(uv_off + d->stride * (h / 2));
     } else {
-        // planar float -> interleaved s16
+        // planar float / s16p / interleaved s16 -> interleaved s16
         int ch = f->ch_layout.nb_channels, n = f->nb_samples;
         int16_t *out = (int16_t *)o;
+        if (ch <= 0) { ch = 1; n = 0; }
         if ((uint32_t)(n * ch * 2) > d->out_cap) n = (int)(d->out_cap / (ch * 2));
         // FFmpeg reorders Vorbis 5.1 to FL FR FC LFE BL BR; the game expects Vorbis order (FL FC FR BL BR LFE)
         // and reorders itself.
         static const int vorbis51[6] = {0, 2, 1, 4, 5, 3};
         bool native = ch == 6 && d->ctx->codec_id == AV_CODEC_ID_VORBIS;
-        for (int i = 0; i < n; i++)
-            for (int k = 0; k < ch; k++) {
-                int src = native ? vorbis51[k] : k;
-                float s = f->format == AV_SAMPLE_FMT_FLTP ? ((const float *)f->data[src])[i] : 0.0f;
-                if (s > 1.0f) s = 1.0f;
-                if (s < -1.0f) s = -1.0f;
-                out[i * ch + k] = (int16_t)(s * 32767.0f);
-            }
+        if (f->format == AV_SAMPLE_FMT_S16) {
+            memcpy(out, f->data[0], (size_t)n * (size_t)ch * 2);
+        } else if (f->format == AV_SAMPLE_FMT_S16P) {
+            for (int i = 0; i < n; i++)
+                for (int k = 0; k < ch; k++) {
+                    int src = native ? vorbis51[k] : k;
+                    out[i * ch + k] = ((const int16_t *)f->data[src])[i];
+                }
+        } else {
+            for (int i = 0; i < n; i++)
+                for (int k = 0; k < ch; k++) {
+                    int src = native ? vorbis51[k] : k;
+                    float s = f->format == AV_SAMPLE_FMT_FLTP ? ((const float *)f->data[src])[i] : 0.0f;
+                    if (s > 1.0f) s = 1.0f;
+                    if (s < -1.0f) s = -1.0f;
+                    out[i * ch + k] = (int16_t)(s * 32767.0f);
+                }
+        }
         size = (uint32_t)(n * ch * 2);
     }
     d->out_busy[slot] = true;
@@ -999,7 +1145,7 @@ static void dec_dtor(Cpu *c) {
 RT_ON_RESET(movie_reset) {
     for (int i = 0; i < MAX_MOVIE_OBJS; i++) {
         Extractor *e = g_movie_objs[0][i];
-        if (e && e->fmt) avformat_close_input(&e->fmt);
+        if (e) ex_close_input(e);
         Decoder *d = g_movie_objs[1][i];
         if (d && d->ctx) avcodec_free_context(&d->ctx);
         g_movie_objs[0][i] = g_movie_objs[1][i] = NULL;

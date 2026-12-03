@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -484,6 +485,37 @@ uint8_t *fs_romfs_read(const char *path, size_t *size) {
     R = was;
     pthread_mutex_unlock(&romfs_lock);
     return out;
+}
+
+bool fs_romfs_find(bool dlc, const char *rel, uint64_t *off_out, uint64_t *size_out) {
+    if (!rel) return false;
+    while (*rel == '/') rel++;
+    if (!*rel) return false;
+    int fd = dlc ? aoc_fd : romfs_fd;
+    if (fd == -1) return false;
+    pthread_mutex_lock(&romfs_lock);
+    RomImage *img = dlc ? &img_dlc : &img_game;
+    bool found = false;
+    for (int i = 0; i < img->rom_nfiles_; i++) {
+        if (!strcasecmp(img->rom_files_[i].path, rel)) {
+            if (off_out) *off_out = img->rom_files_[i].off;
+            if (size_out) *size_out = img->rom_files_[i].size;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&romfs_lock);
+    return found;
+}
+
+ssize_t fs_romfs_pread(bool dlc, uint64_t off, void *dst, size_t n) {
+    int fd = dlc ? aoc_fd : romfs_fd;
+    if (fd == -1 || !dst || !n) return -1;
+    RomImage *was = R;
+    R = dlc ? &img_dlc : &img_game;
+    ssize_t r = romfs_read(fd, (uint8_t *)dst, n, off);
+    R = was;
+    return r;
 }
 
 // ------------------------------------------------------------------ IStorage (raw RomFS image)

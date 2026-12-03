@@ -369,7 +369,7 @@ def _verify_p11_crash_root_cause_fixes():
     assert "uint64_t rt_host_fn_entry(uint64_t pc, uint64_t *offset)" in dispatch_c
     assert "const char *s = rt_host_fn_name(pc, &off);" in android_c
     assert "bool ours = di.dli_fbase && di.dli_fbase == self.dli_fbase;" not in android_c
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
     print("  -> PASS: p11 UnitHeap guest-window preservation, Movie full Cpu state + NV12/guest pointers, and Crash/Backtrace diagnostics verified.")
 
 _verify_p11_crash_root_cause_fixes()
@@ -390,7 +390,7 @@ def _verify_p13_safe_patch():
     gradle_kts = (repo_root / "android" / "botwrecompandroid" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
 
     # 1. Version sync (p13 / vc 45)
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
 
     # 2. Symbol lookup & HLE slot attribution
     assert "s->size > 0" in loader_c and "0x4000ull" in loader_c, "loader_symbol_at must bound matches by ELF symbol size"
@@ -1107,7 +1107,7 @@ def _verify_p16_thermal_affinity_memfd_ahb_dedup():
     gradle_kts = (repo_root / "android" / "botwrecompandroid" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
 
     # 2. Thermal-aware CPU topology & dynamic Gold/Prime steering (avoid pinned throttling on SD855 1036 MHz Prime)
     assert "void plat_refresh_fast_affinity(void);" in platform_h
@@ -1157,7 +1157,7 @@ def _verify_p17_sigbus_pacer_thermal_batch_postfx():
     gradle_kts = (repo_root / "android" / "botwrecompandroid" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
 
     # Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
 
     # Settings & UI wiring
     assert "int target_fps;" in settings_h and "int skip_postfx;" in settings_h
@@ -1216,8 +1216,8 @@ def _verify_p19_mhrise_affinity_and_no_shadows():
     forensics_c = (repo_root / "runtime" / "nvn" / "vulkan" / "ryza_forensics.c").read_text(encoding="utf-8")
 
     # Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
     assert '#define RYZA_VERSION_NAME "0.3.2-exp-mhrise-2"' in forensics_c
 
     # 1. MHRise os.cpp rule: < 3 big cores unpinning
@@ -1264,7 +1264,7 @@ def _verify_p20_gpu_unswizzle_driverid_spirv_hardening():
     gradle_kts = (repo_root / "android" / "botwrecompandroid" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
 
     # 0. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
 
     # 1. Priority #1: GPU compute texture unswizzle (deswizzle.comp + textures.c + settings + UI)
     assert "int gpu_unswizzle;" in settings_h
@@ -1387,8 +1387,8 @@ def _verify_p21_blackscreen_and_unswizzle_fix():
     forensics_c = (repo_root / "runtime" / "nvn" / "vulkan" / "ryza_forensics.c").read_text(encoding="utf-8")
 
     # 0. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
     assert '#define RYZA_VERSION_NAME "0.3.2-exp-mhrise-2"' in forensics_c
 
     # 1. Non-blocking vk_async_kick_flush() in async.c & used in nvnSyncWait(timeout_ns == 0)
@@ -1444,7 +1444,7 @@ def _verify_exp_mhrise_arch():
     workflow = (repo_root / ".github" / "workflows" / "android-release.yml").read_text(encoding="utf-8")
 
     # 0. Version & CI branch trigger
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
     assert "- 'exp/*'" in workflow
     assert "target_compile_options(main PRIVATE -O3 -fno-strict-aliasing" in cmake_txt
 
@@ -1722,8 +1722,8 @@ def _verify_exp_mhrise_arch_v6():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. NvnDescPool shadow_tex + pool lock + canonical view copy + fast wrapper
     assert "void *shadow_tex;" in nvn_h and "pthread_mutex_t lock;" in nvn_h
@@ -1760,8 +1760,8 @@ def _verify_exp_mhrise_arch_v7():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Fast UBO hashing & 2-way gcopy + zero_drv + rs_cache
     assert "hash_words_fast(" in exec_c
@@ -1798,8 +1798,8 @@ def _verify_exp_mhrise_arch_v8():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Skip idle vk_completed_seq() polls
     assert "if (!any_ovf) return;" in exec_c
@@ -1830,8 +1830,8 @@ def _verify_exp_mhrise_arch_v9():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Per-Sub VkFence vkGetFenceStatus polling & monotonic done_seq_cache
     for sym in ["VkFence done_fence;", "vkGetFenceStatus(", "done_seq_advance(", "cq_resolved_seq", "sub_reclaim_fence("]:
@@ -1866,8 +1866,8 @@ def _verify_exp_mhrise_arch_v10():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Full Turnip UBWC on color RTs (including flags==0 scene targets)
     assert "vk_driver_is_turnip()" in textures_c
@@ -1902,8 +1902,8 @@ def _verify_exp_mhrise_arch_v11():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Single-submit frame pipelining
     assert "LARECOMP_SPLIT_PRESENT_SUBMIT" in async_c and "LARECOMP_SPLIT_PRESENT_SUBMIT" in device_c
@@ -1932,8 +1932,8 @@ def _verify_exp_mhrise_arch_v12():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Bounded fence polling & async small tex->buf readback in exec.c / objects.c
     for sym in ["vk_poll_seq_upto", "vk_completed_seq_cached", "wb_queue_raw_copy", "LARECOMP_SYNC_READBACK", "wb_busy_count", "raw_copy"]:
@@ -1966,8 +1966,8 @@ def _verify_exp_mhrise_arch_v13():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Spurious empty-waiter flush gated behind env kill-switch in async.c
     assert "flush_on_empty_waiter" in async_c and "LARECOMP_FLUSH_ON_EMPTY_WAITER" in async_c
@@ -2009,8 +2009,8 @@ def _verify_exp_mhrise_arch_v14():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. FrameGen pre-warmup overload hysteresis gate in framegen.c
     for sym in ["paused_for_load", "obs_frames", "FG_STATUS_PAUSED_LOAD"]:
@@ -2099,8 +2099,8 @@ def _verify_exp_mhrise_arch_v17():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. Shadow-cached steady raw readback in exec.c
     for tok in ["vk_wb_guest_pending_count", "WbRawCacheSlot", "cache_only", "steady-wb shadow cache active"]:
@@ -2131,8 +2131,8 @@ def _verify_exp_mhrise_arch_v18():
     cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
 
     # 1. Version bump
-    assert "versionCode = 71" in gradle_kts and "0.3.2-exp-mhrise-18" in gradle_kts
-    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-18")' in cmake_txt
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
 
     # 2. P0 + P1: vk_bc_upload_region declared in vk.h & implemented in textures.c with vk_transient before cb
     assert "vk_bc_upload_region(" in vk_h
@@ -2158,3 +2158,41 @@ def _verify_exp_mhrise_arch_v18():
 
 
 _verify_exp_mhrise_arch_v18()
+
+
+def _verify_exp_mhrise_arch_v19():
+    from pathlib import Path
+    print("[Test] Verifying exp/mhrise-arch v19 (RomFS AVIO movie playback for .mp4/.webm + Ryza app icon)...")
+    repo_root = Path(__file__).resolve().parents[2]
+    fs_c = (repo_root / "runtime" / "services" / "fs.c").read_text(encoding="utf-8")
+    movie_c = (repo_root / "runtime" / "hle" / "movie.c").read_text(encoding="utf-8")
+    launcher_mm = (repo_root / "runtime" / "ui" / "launcher.mm").read_text(encoding="utf-8")
+    gradle_kts = (repo_root / "android" / "botwrecompandroid" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    cmake_txt = (repo_root / "android" / "botwrecompandroid" / "app" / "src" / "main" / "cpp" / "CMakeLists.txt").read_text(encoding="utf-8")
+    icon_png = repo_root / "assets" / "artwork" / "ryza-icon-v1.png"
+
+    # 1. Version bump
+    assert "versionCode = 72" in gradle_kts and "0.3.2-exp-mhrise-19" in gradle_kts
+    assert 'set(RYZA_VERSION_CODE "72")' in cmake_txt
+    assert 'set(RYZA_VERSION_NAME "0.3.2-exp-mhrise-19")' in cmake_txt
+
+    # 2. RomFS streaming helpers in fs.c
+    assert "bool fs_romfs_find(" in fs_c and "ssize_t fs_romfs_pread(" in fs_c
+
+    # 3. Direct RomFS AVIO + .mp4 + MediaData::FindInt64 in movie.c
+    for tok in ["ex_open_romfs", "romfs_avio_read", "romfs_avio_seek", "ex_close_input",
+                "AVFMT_FLAG_CUSTOM_IO", "movie/opening.mp4", "md_find_int64", "has_movie_ext"]:
+        assert tok in movie_c, f"Missing {tok} in movie.c"
+
+    # 4. keep_loose preserves .mp4 and nested /Movie/ directories in launcher.mm
+    kl_fn = launcher_mm.split("static bool keep_loose(const char *rel) {", 1)[1].split("}", 1)[0]
+    assert ".mp4" in kl_fn and "/Movie/" in kl_fn
+
+    # 5. Ryza app icon asset present and wired in build.gradle.kts
+    assert icon_png.is_file() and icon_png.stat().st_size > 100000
+    assert "assets/artwork/ryza-icon-v1.png" in gradle_kts
+
+    print("  -> PASS: exp/mhrise-arch v19 verified.")
+
+
+_verify_exp_mhrise_arch_v19()

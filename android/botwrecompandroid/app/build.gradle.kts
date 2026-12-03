@@ -21,8 +21,8 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 28
         targetSdk = 34
-        versionCode = 71
-        versionName = "0.3.2-exp-mhrise-18"
+        versionCode = 72
+        versionName = "0.3.2-exp-mhrise-19"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -90,7 +90,7 @@ android {
 val prepareBotwRecompAndroid by tasks.registering {
     val smaa = repo.resolve("third_party/smaa/SMAA.hlsl")
     val font = repo.resolve("third_party/fonts/Baloo2/Baloo2-SemiBold.ttf")
-    val icon = repo.resolve("assets/artwork/triforce-icon-v2.png")
+    val icon = repo.resolve("assets/artwork/ryza-icon-v1.png")
     val background = repo.resolve("assets/artwork/great-plateau-background-v2.png")
     val touchSkin = repo.resolve("assets/artwork/sheikah-touch-atlas-v1.png")
     val touchActions = repo.resolve("assets/artwork/touch-actions-v1.png")

@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <string>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -785,7 +786,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
 // stay loose.
 static bool keep_loose(const char *rel) {
     size_t n = strlen(rel);
-    return !strncmp(rel, "Movie/", 6) || (n > 5 && !strcmp(rel + n - 5, ".webm"));
+    return !strncasecmp(rel, "Movie/", 6) ||
+           strstr(rel, "/Movie/") != NULL || strstr(rel, "/movie/") != NULL ||
+           (n > 5 && !strcasecmp(rel + n - 5, ".webm")) ||
+           (n > 4 && !strcasecmp(rel + n - 4, ".mp4"));
 }
 
 // Called by the activity's import thread with romfs/'s files (relative paths, sizes): romfs.bin straight from the
