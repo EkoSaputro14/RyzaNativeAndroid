@@ -330,14 +330,20 @@ typedef struct {
     int64_t pos;
 } RomfsAvio;
 
+#define EX_MAX_TRACKS 16
+#define EX_Q_CAP 128
+
 typedef struct {
     AVFormatContext *fmt;
     AVIOContext *avio;
     RomfsAvio *romfs_io;
-    int map[16], ntracks;  // exposed track -> stream
+    int map[EX_MAX_TRACKS], ntracks;  // exposed track -> stream
     uint64_t selected;  // bitmask of streams
     AVPacket *pkt;
-    bool have_pkt, eof;
+    AVPacket *q[EX_MAX_TRACKS][EX_Q_CAP];  // per-track FIFO for DTS re-interleaving
+    int q_head[EX_MAX_TRACKS];
+    int q_count[EX_MAX_TRACKS];
+    bool have_pkt, eof, src_eof, logged_interleave;
     bool skippable;  // the launch opening (forced on the first launch, no save yet): A / B / + ends it
 } Extractor;
 
@@ -385,8 +391,34 @@ static int64_t romfs_avio_seek(void *opaque, int64_t offset, int whence) {
     return next;
 }
 
+static void ex_flush_queues(Extractor *e) {
+    if (!e) return;
+    for (int t = 0; t < EX_MAX_TRACKS; t++) {
+        for (int k = 0; k < e->q_count[t]; k++) {
+            int pos = (e->q_head[t] + k) % EX_Q_CAP;
+            av_packet_free(&e->q[t][pos]);
+        }
+        e->q_head[t] = 0;
+        e->q_count[t] = 0;
+    }
+    if (e->pkt && e->have_pkt) av_packet_unref(e->pkt);
+    e->have_pkt = false;
+    e->src_eof = false;
+    e->eof = false;
+}
+
+static int64_t ex_pkt_order_us(const Extractor *e, const AVPacket *p) {
+    if (!e || !e->fmt || !p || p->stream_index < 0 || (unsigned)p->stream_index >= e->fmt->nb_streams)
+        return INT64_MAX;
+    AVStream *s = e->fmt->streams[p->stream_index];
+    int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts;
+    if (ts == AV_NOPTS_VALUE) return INT64_MAX;
+    return av_rescale_q(ts, s->time_base, (AVRational){1, 1000000});
+}
+
 static void ex_close_input(Extractor *e) {
     if (!e) return;
+    ex_flush_queues(e);
     if (e->fmt) avformat_close_input(&e->fmt);
     if (e->avio) {
         av_freep(&e->avio->buffer);
@@ -395,10 +427,9 @@ static void ex_close_input(Extractor *e) {
     free(e->romfs_io);
     e->romfs_io = NULL;
     av_packet_free(&e->pkt);
-    e->have_pkt = false;
-    e->eof = false;
     e->selected = 0;
     e->ntracks = 0;
+    e->logged_interleave = false;
 }
 
 static bool ex_open_romfs(Extractor *e, bool dlc, const char *rel) {
@@ -465,17 +496,82 @@ static void ex_fill(Extractor *e) {
             pressed_at = 0;
             int64_t to = e->fmt->duration - 500000;
             if (av_seek_frame(e->fmt, -1, to, AVSEEK_FLAG_BACKWARD) >= 0) {
-                if (e->have_pkt) { av_packet_unref(e->pkt); e->have_pkt = false; }
+                ex_flush_queues(e);
                 LOG("[movie] opening: still playing -> seek to the end\n");
             }
             e->skippable = false;  // (done: later presses on the title / file select are the menus' own)
         }
         g_skip_held = held, g_skip_pressed_at = pressed_at;
     }
-    while (!e->have_pkt && !e->eof) {
-        if (av_read_frame(e->fmt, e->pkt) < 0) { e->eof = true; break; }
-        if (e->selected & (1ull << e->pkt->stream_index)) e->have_pkt = true;
-        else av_packet_unref(e->pkt);
+    if (e->have_pkt || e->eof) return;
+    int sel_tracks = 0;
+    for (int i = 0; i < e->ntracks; i++) {
+        int si = e->map[i];
+        if (si >= 0 && si < 64 && (e->selected & (1ull << si))) sel_tracks++;
+    }
+    if (sel_tracks == 0) return;
+
+    // Buffer ahead per track until every selected track has >= 1 packet or EOF / EX_Q_CAP, then emit
+    // the packet with the earliest DTS (re-interleaving ~1s chunked MP4s so one track cannot starve another).
+    while (!e->src_eof) {
+        bool need_more = false, any_full = false;
+        for (int i = 0; i < e->ntracks; i++) {
+            int si = e->map[i];
+            if (si < 0 || si >= 64 || !(e->selected & (1ull << si))) continue;
+            if (e->q_count[i] == 0) need_more = true;
+            if (e->q_count[i] >= EX_Q_CAP) any_full = true;
+        }
+        if (!need_more || any_full) break;
+        AVPacket *p = av_packet_alloc();
+        if (!p) { e->src_eof = true; break; }
+        if (av_read_frame(e->fmt, p) < 0) {
+            av_packet_free(&p);
+            e->src_eof = true;
+            break;
+        }
+        int track = -1;
+        if (p->stream_index >= 0 && p->stream_index < 64 && (e->selected & (1ull << p->stream_index))) {
+            for (int i = 0; i < e->ntracks; i++) {
+                if (e->map[i] == p->stream_index) { track = i; break; }
+            }
+        }
+        if (track >= 0 && e->q_count[track] < EX_Q_CAP) {
+            int tail = (e->q_head[track] + e->q_count[track]) % EX_Q_CAP;
+            e->q[track][tail] = p;
+            e->q_count[track]++;
+        } else {
+            av_packet_free(&p);
+        }
+    }
+
+    int best_t = -1;
+    int64_t best_us = INT64_MAX;
+    for (int i = 0; i < e->ntracks; i++) {
+        int si = e->map[i];
+        if (si < 0 || si >= 64 || !(e->selected & (1ull << si))) continue;
+        if (e->q_count[i] <= 0) continue;
+        int64_t us = ex_pkt_order_us(e, e->q[i][e->q_head[i]]);
+        if (best_t < 0 || us < best_us) {
+            best_t = i;
+            best_us = us;
+        }
+    }
+    if (best_t >= 0) {
+        if (sel_tracks > 1 && !e->logged_interleave) {
+            e->logged_interleave = true;
+            LOG("[movie] extractor: DTS-interleaved %d tracks (q_cap=%d, buffered=%d/%d)\n",
+                sel_tracks, EX_Q_CAP, e->q_count[0], e->ntracks > 1 ? e->q_count[1] : 0);
+        }
+        AVPacket *fp = e->q[best_t][e->q_head[best_t]];
+        e->q[best_t][e->q_head[best_t]] = NULL;
+        e->q_head[best_t] = (e->q_head[best_t] + 1) % EX_Q_CAP;
+        e->q_count[best_t]--;
+        av_packet_unref(e->pkt);
+        av_packet_move_ref(e->pkt, fp);
+        av_packet_free(&fp);
+        e->have_pkt = true;
+    } else if (e->src_eof) {
+        e->eof = true;
     }
 }
 
@@ -653,8 +749,7 @@ static void ex_get_sample_time(Cpu *c) {
 static void ex_seek(Cpu *c) {
     Extractor *e = self_state(c);
     if (!e->fmt) { c->x[0] = 1; return; }
-    if (e->have_pkt) { av_packet_unref(e->pkt); e->have_pkt = false; }
-    e->eof = false;
+    ex_flush_queues(e);
     av_seek_frame(e->fmt, -1, (int64_t)c->x[1], AVSEEK_FLAG_BACKWARD);
     c->x[0] = 0;
 }
@@ -729,6 +824,8 @@ HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", movie_extractor_ctor) {
 // ------------------------------------------------------------------ Decoder
 #define NIN 6
 #define NOUT 12
+#define NOUT_AUDIO 24
+#define NOUT_MAX 24
 #define NPENDING 24
 
 typedef struct {
@@ -742,14 +839,15 @@ typedef struct {
     AVFrame *frame;
     AVPacket *pkt;
     bool video;
+    int nout;
     uint64_t events[4];  // input available, output available, format changed, error
     uint8_t *in_mem[NIN];
     uint32_t in_cap;
     bool in_busy[NIN];
-    uint8_t *out_mem[NOUT];
-    uint32_t out_cap, out_size[NOUT];
-    bool out_busy[NOUT];
-    OutReady ready[NOUT];
+    uint8_t *out_mem[NOUT_MAX];
+    uint32_t out_cap, out_size[NOUT_MAX];
+    bool out_busy[NOUT_MAX];
+    OutReady ready[NOUT_MAX];
     int nready;
     int width, height, stride, sample_rate, channels;
     struct SwsContext *sws;
@@ -787,7 +885,7 @@ static bool milestone(Decoder *d, uint32_t bit) {
 
 // Input / output buffers live in the HLE heap, which only a reboot frees: buffers of destroyed decoders are kept
 // for the next movie (the title's attract loop replays the opening, ~37 MB of buffers per showing).
-static struct { uint8_t *mem; uint32_t size; } g_buf_pool[64];
+static struct { uint8_t *mem; uint32_t size; } g_buf_pool[96];
 static int g_nbuf_pool;
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *buf_get(uint32_t size) {
@@ -805,7 +903,7 @@ static uint8_t *buf_get(uint32_t size) {
 static void buf_put(uint8_t *m, uint32_t size) {
     if (!m) return;
     pthread_mutex_lock(&g_pool_lock);
-    if (g_nbuf_pool < 64) g_buf_pool[g_nbuf_pool++].mem = m, g_buf_pool[g_nbuf_pool - 1].size = size;
+    if (g_nbuf_pool < 96) g_buf_pool[g_nbuf_pool++].mem = m, g_buf_pool[g_nbuf_pool - 1].size = size;
     pthread_mutex_unlock(&g_pool_lock);
 }
 
@@ -848,6 +946,7 @@ static void dec_configure(Cpu *c) {
     d->frame = av_frame_alloc();
     d->pkt = av_packet_alloc();
     d->video = p->codec_type == AVMEDIA_TYPE_VIDEO;
+    d->nout = d->video ? NOUT : NOUT_AUDIO;
     d->width = p->width;
     d->height = p->height;
     d->stride = (p->width + 255) & ~255;
@@ -856,7 +955,7 @@ static void dec_configure(Cpu *c) {
     d->in_cap = d->video ? 4 << 20 : 256 << 10;
     d->out_cap = d->video ? (uint32_t)(d->stride * ((d->height + 15) & ~15) * 3 / 2) : 64 << 10;
     for (int i = 0; i < NIN; i++) d->in_mem[i] = buf_get(d->in_cap);
-    for (int i = 0; i < NOUT; i++) d->out_mem[i] = buf_get(d->out_cap);
+    for (int i = 0; i < d->nout; i++) d->out_mem[i] = buf_get(d->out_cap);
     LOG("[movie] decoder %s configured: %dx%d %d Hz %d ch\n", codec->name, d->width, d->height, d->sample_rate, d->channels);
     c->x[0] = 0;
 }
@@ -978,13 +1077,18 @@ static void movie_stats(void) {
     last = now;
 }
 
+static inline int dec_nout(const Decoder *d) {
+    return (d && d->nout > 0 && d->nout <= NOUT_MAX) ? d->nout : NOUT;
+}
+
 static void dec_acquire_input(Cpu *c) {
     Decoder *d = self_state(c);
     n_acq_in++;
     movie_stats();
     pthread_mutex_lock(&d->lock);
+    int nout = dec_nout(d);
     int out_free = 0;
-    for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) out_free++;
+    for (int i = 0; i < nout; i++) if (!d->out_busy[i]) out_free++;
     if (out_free < 2 || d->npending) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }  // backpressure
     int idx = -1, free_n = 0;
     for (int i = 0; i < NIN; i++)
@@ -1073,9 +1177,10 @@ static uint32_t convert_frame_to_buf(const Decoder *d, const AVFrame *f, uint8_t
 static bool emit_frame_unlocked(Decoder *d, const AVFrame *f, int64_t time, uint32_t flags, bool check_pending) {
     int slot = -1;
     uint8_t *o = NULL;
+    int nout = dec_nout(d);
     pthread_mutex_lock(&d->lock);
     if (check_pending && d->npending) { pthread_mutex_unlock(&d->lock); return false; }
-    for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) { slot = i; break; }
+    for (int i = 0; i < nout; i++) if (!d->out_busy[i]) { slot = i; break; }
     if (slot < 0) { pthread_mutex_unlock(&d->lock); return false; }
     d->out_busy[slot] = true;
     o = d->out_mem[slot];
@@ -1085,7 +1190,7 @@ static bool emit_frame_unlocked(Decoder *d, const AVFrame *f, int64_t time, uint
 
     pthread_mutex_lock(&d->lock);
     d->out_size[slot] = size;
-    if (d->nready < NOUT) d->ready[d->nready++] = (OutReady){slot, time, flags};
+    if (d->nready < nout) d->ready[d->nready++] = (OutReady){slot, time, flags};
     pthread_mutex_unlock(&d->lock);
     return true;
 }
@@ -1093,6 +1198,7 @@ static bool emit_frame_unlocked(Decoder *d, const AVFrame *f, int64_t time, uint
 // Emit queued frames (and a pending end-of-stream marker) into free output slots without holding d->lock across conversion.
 static bool flush_pending_unlocked(Decoder *d) {
     bool any = false;
+    int nout = dec_nout(d);
     pthread_mutex_lock(&d->emit_lock);
     for (;;) {
         AVFrame *pf = NULL;
@@ -1100,7 +1206,7 @@ static bool flush_pending_unlocked(Decoder *d) {
         bool emit_eos = false;
         pthread_mutex_lock(&d->lock);
         int slot = -1;
-        for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) { slot = i; break; }
+        for (int i = 0; i < nout; i++) if (!d->out_busy[i]) { slot = i; break; }
         if (slot < 0) { pthread_mutex_unlock(&d->lock); break; }
         if (d->npending > 0) {
             pf = d->pending[0];
@@ -1124,7 +1230,7 @@ static bool flush_pending_unlocked(Decoder *d) {
 
         pthread_mutex_lock(&d->lock);
         d->out_size[slot] = size;
-        if (d->nready < NOUT) d->ready[d->nready++] = (OutReady){slot, pt, emit_eos ? MOVIE_EOS : 0};
+        if (d->nready < nout) d->ready[d->nready++] = (OutReady){slot, pt, emit_eos ? MOVIE_EOS : 0};
         pthread_mutex_unlock(&d->lock);
         any = true;
     }
@@ -1235,7 +1341,8 @@ static void dec_get_output_buffer(Cpu *c) {
     n_get_out++;
     int i = (int)c->x[1];
     MBuffer *b = BUF(c->x[2]);
-    if (!d || !b || i < 0 || i >= NOUT || !d->out_mem[i]) { c->x[0] = 1; return; }
+    int nout = dec_nout(d);
+    if (!d || !b || i < 0 || i >= nout || !d->out_mem[i]) { c->x[0] = 1; return; }
     MILESTONE(d, MS_GET_OUT, "first output buffer: base %llx capacity %llu offset %d\n", d->video ? "video" : "audio",
               (unsigned long long)b->base, (unsigned long long)b->capacity, b->offset);
     if (d->video && movie_ptr_ok(b->base) && b->capacity == 8) {
@@ -1307,8 +1414,9 @@ static void dec_release_output(Cpu *c) {
     n_rel_out++;
     MILESTONE(d, MS_REL_OUT, "first output released\n", d->video ? "video" : "audio");
     // Mark output slot free quickly under d->lock, then flush any pending frames without blocking FFmpeg decode.
+    int nout = dec_nout(d);
     pthread_mutex_lock(&d->lock);
-    if (i >= 0 && i < NOUT) d->out_busy[i] = false;
+    if (i >= 0 && i < nout) d->out_busy[i] = false;
     bool has_pending = d->npending > 0 || d->eos_pending;
     pthread_mutex_unlock(&d->lock);
     bool produced = has_pending ? flush_pending_unlocked(d) : false;
@@ -1321,12 +1429,13 @@ static void dec_dtor(Cpu *c) {
     Decoder *d = self_state(c);
     if (!d) { c->x[0] = 0; return; }
     dec_stop(c);
+    int nout = dec_nout(d);
     pthread_mutex_lock(&d->codec_lock);
     pthread_mutex_lock(&d->emit_lock);
     pthread_mutex_lock(&d->lock);
     if (d->ctx) avcodec_free_context(&d->ctx);
     for (int i = 0; i < NIN; i++) buf_put(d->in_mem[i], d->in_cap), d->in_mem[i] = NULL;
-    for (int i = 0; i < NOUT; i++) buf_put(d->out_mem[i], d->out_cap), d->out_mem[i] = NULL;
+    for (int i = 0; i < nout; i++) buf_put(d->out_mem[i], d->out_cap), d->out_mem[i] = NULL;
     for (int i = 0; i < d->npending; i++) av_frame_free(&d->pending[i]);
     d->npending = d->nready = 0;
     av_frame_free(&d->frame);
