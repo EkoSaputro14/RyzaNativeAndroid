@@ -119,10 +119,14 @@ HLE_FUNC("_ZNK5movie9MediaData9FindInt32EPKcPi", md_find_int32) {
     MediaData *m = md(c->x[0]);
     const char *k = movie_ptr_ok(c->x[1]) ? (const char *)(uintptr_t)c->x[1] : NULL;
     if (!m || !k || !movie_ptr_ok(c->x[2])) { c->x[0] = 0; return; }
-    if (!strcmp(k, "nv12-y-stride") || !strcmp(k, "nv12-uv-offset") || !strcmp(k, "stride"))
-        g_movie_queried_nv12_stride = true;
     for (int i = 0; i < m->n; i++)
-        if (!m->e[i].is_str && !strcmp(m->e[i].key, k)) { *(int32_t *)(uintptr_t)c->x[2] = (int32_t)m->e[i].ival; c->x[0] = 1; return; }
+        if (!m->e[i].is_str && !strcmp(m->e[i].key, k)) {
+            if (!strcmp(k, "nv12-y-stride") || !strcmp(k, "nv12-uv-offset"))
+                g_movie_queried_nv12_stride = true;
+            *(int32_t *)(uintptr_t)c->x[2] = (int32_t)m->e[i].ival;
+            c->x[0] = 1;
+            return;
+        }
     c->x[0] = 0;
 }
 HLE_FUNC("_ZNK5movie9MediaData9FindInt64EPKcPl", md_find_int64) {
@@ -159,6 +163,29 @@ HLE_FUNC("_ZNK5movie9MediaData8FindRectEPKcPiS3_S3_S3_", md_find_rect) {
     if (movie_ptr_ok(c->x[5])) *(int32_t *)(uintptr_t)c->x[5] = (int32_t)h - 1;
     c->x[0] = 1;
 }
+HLE_FUNC("_ZN5movie9MediaData8SetInt32EPKci", md_set_int32) {
+    MediaData *m = md(c->x[0]);
+    const char *k = movie_ptr_ok(c->x[1]) ? (const char *)(uintptr_t)c->x[1] : NULL;
+    if (m && k) md_set_int(m, k, (int32_t)c->x[2]);
+    c->x[0] = 0;
+}
+HLE_FUNC("_ZN5movie9MediaData8SetInt64EPKcl", md_set_int64) {
+    MediaData *m = md(c->x[0]);
+    const char *k = movie_ptr_ok(c->x[1]) ? (const char *)(uintptr_t)c->x[1] : NULL;
+    if (m && k) md_set_int(m, k, (int64_t)c->x[2]);
+    c->x[0] = 0;
+}
+HLE_FUNC("_ZN5movie9MediaData9SetStringEPKcS2_", md_set_string) {
+    MediaData *m = md(c->x[0]);
+    const char *k = movie_ptr_ok(c->x[1]) ? (const char *)(uintptr_t)c->x[1] : NULL;
+    const char *v = movie_ptr_ok(c->x[2]) ? (const char *)(uintptr_t)c->x[2] : "";
+    if (m && k) md_set_str(m, k, v);
+    c->x[0] = 0;
+}
+HLE_FUNC("_ZN5movie9MediaData7SetRectEPKciiii", md_set_rect) {
+    (void)c;
+    c->x[0] = 0;
+}
 
 // ------------------------------------------------------------------ Buffer (8-byte handle in the 2017 SDK, 0x40 in 2019's)
 typedef struct {
@@ -167,6 +194,7 @@ typedef struct {
     int64_t i64;
     uint32_t u32;
     int32_t i32;
+    uint64_t nvn_dev, nvn_sync;
 } MBuffer;
 
 static MBuffer *mbuf(uint64_t guest) {
@@ -240,6 +268,12 @@ HLE_FUNC("_ZN5movie6Buffer13GetUint32DataEv", buf_get_u32_old) { buf_get_u32(c);
 HLE_FUNC("_ZN5movie6Buffer12SetInt32DataEi", buf_set_i32) { MBuffer *b = BUF(c->x[0]); if (b) b->i32 = (int32_t)c->x[1]; }
 HLE_FUNC("_ZNK5movie6Buffer12GetInt32DataEv", buf_get_i32) { MBuffer *b = BUF(c->x[0]); c->x[0] = b ? (uint32_t)b->i32 : 0; }
 HLE_FUNC("_ZN5movie6Buffer12GetInt32DataEv", buf_get_i32_old) { buf_get_i32(c); }
+HLE_FUNC("_ZN5movie6Buffer9SetNvnDevEPv", buf_set_nvn_dev) { MBuffer *b = BUF(c->x[0]); if (b) b->nvn_dev = c->x[1]; }
+HLE_FUNC("_ZN5movie6Buffer10SetNvnSyncEPv", buf_set_nvn_sync) { MBuffer *b = BUF(c->x[0]); if (b) b->nvn_sync = c->x[1]; }
+HLE_FUNC("_ZNK5movie6Buffer9GetNvnDevEv", buf_get_nvn_dev) { MBuffer *b = BUF(c->x[0]); c->x[0] = b ? b->nvn_dev : 0; }
+HLE_FUNC("_ZN5movie6Buffer9GetNvnDevEv", buf_get_nvn_dev_old) { buf_get_nvn_dev(c); }
+HLE_FUNC("_ZNK5movie6Buffer10GetNvnSyncEv", buf_get_nvn_sync) { MBuffer *b = BUF(c->x[0]); c->x[0] = b ? b->nvn_sync : 0; }
+HLE_FUNC("_ZN5movie6Buffer10GetNvnSyncEv", buf_get_nvn_sync_old) { buf_get_nvn_sync(c); }
 
 HLE_FUNC("_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", movie_set_allocator) { c->x[0] = 0; }
 HLE_FUNC("_ZN5movie17SetThreadPriorityEi", movie_set_thread_priority) { c->x[0] = 0; }
@@ -764,6 +798,8 @@ static void dec_signal(Cpu *c, Decoder *d, int i) {
 
 typedef struct NvnTexture NvnTexture;
 void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t h, uint32_t stride);
+extern NvnTexture *nvn_movie_resolve_texture(uint64_t base);
+extern void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
 
 static void dec_configure(Cpu *c) {
     Decoder *d = self_state(c);
@@ -1051,7 +1087,7 @@ static void dec_get_output_buffer(Cpu *c) {
               (unsigned long long)b->base, (unsigned long long)b->capacity, b->offset);
     if (d->video && movie_ptr_ok(b->base) && b->capacity == 8) {
         // texture output mode: the buffer points at the game's NVNtexture; write RGBA into it
-        NvnTexture *t = *(NvnTexture **)(uintptr_t)b->base;
+        NvnTexture *t = nvn_movie_resolve_texture(b->base);
         int w = d->width, h = d->height;
         if (!t || (uint64_t)(uintptr_t)t < 0x10000ull || w <= 0 || h <= 0 || d->stride <= 0) { c->x[0] = 1; return; }
         if (!d->sws)
@@ -1064,6 +1100,7 @@ static void dec_get_output_buffer(Cpu *c) {
         int dst_stride[1] = {w * 4};
         sws_scale(d->sws, src, src_stride, 0, h, dst, dst_stride);
         renderer_upload_rgba(t, d->rgba, (uint32_t)w, (uint32_t)h, (uint32_t)w * 4);
+        if (movie_ptr_ok(b->nvn_sync)) nvn_sync_set_seq(b->nvn_sync, 0);
         c->x[0] = 0;
         return;
     }
@@ -1174,8 +1211,8 @@ HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11Dec
         vt = g_dec_vt = make_vtable(f, 19, "Decoder");
     }
     uint64_t *self = (uint64_t *)(uintptr_t)c->x[0];
-    if (getenv("LARECOMP_LOG_MOVIE"))  // (BOTW 1.8.2's player: format 4, mode 1)
-        LOG("[movie] decoder type %u, output format %u, mode %u\n", (unsigned)c->x[1], (unsigned)c->x[2], (unsigned)c->x[3]);
+    LOG("[movie] decoder ctor: type=%u output_format=%u mode=%u\n",
+        (unsigned)c->x[1], (unsigned)c->x[2], (unsigned)c->x[3]);
     Decoder *d = calloc(1, sizeof *d);
     movie_track(1, d, true);
     pthread_mutex_init(&d->lock, NULL);

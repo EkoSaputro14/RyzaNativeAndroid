@@ -1107,6 +1107,18 @@ static uint64_t obj_debug_id(uint64_t g) {
     NvnTexture *t = HOST(NvnTexture, g);
     return t ? t->debug_id : 0;
 }
+// Resolve the NVNtexture passed via movie::Buffer::SetDataAndCapacity(ptr, 8).
+// Handles both NVNtexture* (direct guest object: OBJ_TAG at ptr+8) and
+// NVNtexture** (pointer to guest NVNtexture*: OBJ_TAG at (*ptr)+8).
+NvnTexture *nvn_movie_resolve_texture(uint64_t base) {
+    if (!nvn_guest_range(base, 8)) return NULL;
+    if (nvn_guest_range(base, 32) && G(uint32_t, base, 8) == OBJ_TAG)
+        return HOST(NvnTexture, base);
+    uint64_t inner = G(uint64_t, base, 0);
+    if (nvn_guest_range(inner, 32) && G(uint32_t, inner, 8) == OBJ_TAG)
+        return HOST(NvnTexture, inner);
+    return HOST(NvnTexture, base);
+}
 // The same image: the description but its swizzle, which only says how it is read. BOTW 1.8.2 draws its minimap
 // into a 288x288 target and samples it through a second object over the same memory with alpha ONE: as two
 // textures, the second was an image of its own, never drawn (the map layer of the minimap was missing). Each guest
