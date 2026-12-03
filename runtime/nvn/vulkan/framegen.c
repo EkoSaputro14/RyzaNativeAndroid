@@ -532,6 +532,15 @@ VkImageView vk_framegen_prepare(VkCommandBuffer cb, TexBackend *src_tex) {
         fg_hard_reset();
         return VK_NULL_HANDLE;
     }
+#ifndef LARECOMP_NO_FFMPEG
+    extern volatile int g_movie_playing;
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) {
+        vk_framegen_reset();
+        atomic_store_explicit(&g_fg.status, FG_STATUS_OFF, memory_order_relaxed);
+        atomic_store_explicit(&g_fg.is_active, false, memory_order_relaxed);
+        return VK_NULL_HANDLE;
+    }
+#endif
     if (!src_tex || !src_tex->image || src_tex->width < 64u || src_tex->height < 64u ||
         (src_tex->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) {
         vk_framegen_reset();

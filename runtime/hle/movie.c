@@ -10,6 +10,9 @@
 //   11 SendInputBufferForDecode(int, int off, int size, int64 time, uint32 flags),
 //   12 AcquireOutputBufferIndex(int*, int64*, uint32*, int*), 13 GetOutputBuffer(int, Buffer*),
 //   15 ReleaseOutputBufferIndex(int), 18 GetOutputBufferFormat(int, MediaData*).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/time.h>
@@ -18,6 +21,12 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#ifdef __ANDROID__
+#include <sched.h>
+#endif
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -396,7 +405,7 @@ static bool ex_open_romfs(Extractor *e, bool dlc, const char *rel) {
     uint64_t off = 0, sz = 0;
     if (!fs_romfs_find(dlc, rel, &off, &sz)) return false;
     RomfsAvio *rio = calloc(1, sizeof *rio);
-    unsigned char *iobuf = av_malloc(65536);
+    unsigned char *iobuf = av_malloc(262144);
     if (!rio || !iobuf) {
         free(rio);
         av_free(iobuf);
@@ -405,7 +414,7 @@ static bool ex_open_romfs(Extractor *e, bool dlc, const char *rel) {
     rio->dlc = dlc;
     rio->base_off = off;
     rio->size = sz;
-    AVIOContext *avio = avio_alloc_context(iobuf, 65536, 0, rio, romfs_avio_read, NULL, romfs_avio_seek);
+    AVIOContext *avio = avio_alloc_context(iobuf, 262144, 0, rio, romfs_avio_read, NULL, romfs_avio_seek);
     if (!avio) {
         free(rio);
         av_free(iobuf);
@@ -503,7 +512,10 @@ static void ex_set_data_source(Cpu *c) {
         if (dir) closedir(dir);
     }
     bool stand_in = false;
-    bool opened = (avformat_open_input(&e->fmt, host, NULL, NULL) >= 0 && avformat_find_stream_info(e->fmt, NULL) >= 0);
+    AVDictionary *open_opts = NULL;
+    av_dict_set(&open_opts, "blocksize", "262144", 0);
+    bool opened = (avformat_open_input(&e->fmt, host, NULL, &open_opts) >= 0 && avformat_find_stream_info(e->fmt, NULL) >= 0);
+    av_dict_free(&open_opts);
     if (!opened) {
         if (e->fmt) avformat_close_input(&e->fmt);
         if (rel && *rel) opened = ex_open_romfs(e, is_dlc, rel);
@@ -715,9 +727,9 @@ HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", movie_extractor_ctor) {
 }
 
 // ------------------------------------------------------------------ Decoder
-#define NIN 4
-#define NOUT 6
-#define NPENDING 16
+#define NIN 6
+#define NOUT 12
+#define NPENDING 24
 
 typedef struct {
     int idx;
@@ -753,7 +765,13 @@ typedef struct {
     bool format_acked;
     int notified_w, notified_h;
     uint32_t seen;  // the milestones logged (milestone)
+    // Lock hierarchy (strict DAG, deadlock-free):
+    //   codec_lock -> emit_lock -> lock
+    // event_lock is a leaf lock (never combined with codec_lock/emit_lock/lock).
     pthread_mutex_t lock;
+    pthread_mutex_t codec_lock;
+    pthread_mutex_t emit_lock;
+    pthread_mutex_t event_lock;
 } Decoder;
 
 // Each decoder's first start, input, decoded frame, output... logged once, always: a movie that freezes the game
@@ -791,12 +809,13 @@ static void buf_put(uint8_t *m, uint32_t size) {
     pthread_mutex_unlock(&g_pool_lock);
 }
 
-// Signal one of the game's decoder events unless the decoder was stopped. Under the lock so a Stop on another
-// thread can't slip between the check and the signal.
+// Signal one of the game's decoder events unless the decoder was stopped. Serialized under event_lock so
+// a Stop on another thread can't clear events mid-SignalEvent without stalling queue operations.
 static void dec_signal(Cpu *c, Decoder *d, int i) {
-    pthread_mutex_lock(&d->lock);
-    if (!d->stopped) signal_guest_event(c, d->events[i]);
-    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_lock(&d->event_lock);
+    if (!__atomic_load_n(&d->stopped, __ATOMIC_ACQUIRE) && d->events[i])
+        signal_guest_event(c, d->events[i]);
+    pthread_mutex_unlock(&d->event_lock);
 }
 
 typedef struct NvnTexture NvnTexture;
@@ -815,7 +834,17 @@ static void dec_configure(Cpu *c) {
     if (!d->ctx) { c->x[0] = 1; return; }
     avcodec_parameters_to_context(d->ctx, p);
     d->ctx->thread_count = 4;
+#ifdef __ANDROID__
+    extern void plat_thread_allow_all(void);
+    cpu_set_t prev_mask;
+    bool restore_aff = (sched_getaffinity(0, sizeof prev_mask, &prev_mask) == 0);
+    plat_thread_allow_all();
+    int open_rc = avcodec_open2(d->ctx, codec, NULL);
+    if (restore_aff) sched_setaffinity(0, sizeof prev_mask, &prev_mask);
+    if (open_rc < 0) { LOG("[movie] cannot open decoder\n"); c->x[0] = 1; return; }
+#else
     if (avcodec_open2(d->ctx, codec, NULL) < 0) { LOG("[movie] cannot open decoder\n"); c->x[0] = 1; return; }
+#endif
     d->frame = av_frame_alloc();
     d->pkt = av_packet_alloc();
     d->video = p->codec_type == AVMEDIA_TYPE_VIDEO;
@@ -866,7 +895,7 @@ static void dec_get_output_format(Cpu *c) {
         d->format_acked = true;
         d->notified_w = d->width;
         d->notified_h = d->height;
-        resume = !d->stopped;
+        resume = !__atomic_load_n(&d->stopped, __ATOMIC_ACQUIRE);
         has_ready = d->nready > 0;
         pthread_mutex_unlock(&d->lock);
         MILESTONE(d, MS_FMT_GET, "GetOutputFormat queried (%dx%d)\n", d->video ? "video" : "audio", d->width, d->height);
@@ -885,8 +914,10 @@ volatile int g_movie_playing;
 
 static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
+    pthread_mutex_lock(&d->event_lock);
+    __atomic_store_n(&d->stopped, false, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&d->event_lock);
     pthread_mutex_lock(&d->lock);
-    d->stopped = false;
     d->format_notified = false;
     d->format_acked = false;
     bool notify_fmt = d->video && d->width > 0 && d->height > 0 && d->events[2] != 0;
@@ -917,15 +948,17 @@ static void dec_stop(Cpu *c) {
     if (!clear_event) clear_event = guest_sym("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
     pthread_mutex_lock(&d->lock);
     if (d->playing) d->playing = false, __atomic_sub_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED);
-    if (!d->stopped) {
-        d->stopped = true;
+    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_lock(&d->event_lock);
+    if (!__atomic_load_n(&d->stopped, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&d->stopped, true, __ATOMIC_RELEASE);
         LOG("[movie] decoder %s stopped\n", d->video ? "video" : "audio");
         Cpu saved = *c;
         for (int i = 0; i < 4; i++)
             if (d->events[i]) { c->x[0] = d->events[i]; guest_call(c, clear_event); }
         *c = saved;
     }
-    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_unlock(&d->event_lock);
     c->x[0] = 0;
 }
 
@@ -976,78 +1009,126 @@ static void dec_get_input_buffer(Cpu *c) {
     c->x[0] = 0;
 }
 
-// Copy a decoded frame into an output slot; caller holds the lock.
-static bool emit_frame(Decoder *d, AVFrame *f, int64_t time, uint32_t flags) {
-    int slot = -1;
-    for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) { slot = i; break; }
-    if (slot < 0) return false;
-    uint8_t *o = d->out_mem[slot];
-    uint32_t size = 0;
-    if (flags & MOVIE_EOS) {
-        size = 0;
-    } else if (d->video) {
+// NEON-accelerated U/V plane interleaving for YUV420P -> NV12.
+static inline void interleave_uv_nv12(uint8_t *dst, const uint8_t *u, const uint8_t *v, int pairs) {
+    int x = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (; x + 16 <= pairs; x += 16) {
+        uint8x16x2_t uv = {{vld1q_u8(u + x), vld1q_u8(v + x)}};
+        vst2q_u8(dst + 2 * x, uv);
+    }
+#endif
+    for (; x < pairs; x++) {
+        dst[2 * x] = u[x];
+        dst[2 * x + 1] = v[x];
+    }
+}
+
+// Pure frame conversion into caller-owned buffer o; requires NO locks.
+static uint32_t convert_frame_to_buf(const Decoder *d, const AVFrame *f, uint8_t *o, uint32_t flags) {
+    if (flags & MOVIE_EOS) return 0;
+    if (d->video) {
         int h = d->height, w = d->width, uv_off = d->stride * ((h + 15) & ~15);
         for (int y = 0; y < h; y++) memcpy(o + y * d->stride, f->data[0] + y * f->linesize[0], w);
         if (f->format == AV_PIX_FMT_NV12 && f->data[1]) {
             for (int y = 0; y < h / 2; y++) memcpy(o + uv_off + y * d->stride, f->data[1] + y * f->linesize[1], w);
         } else if (f->data[1] && f->data[2]) {
-            for (int y = 0; y < h / 2; y++) {  // interleave U and V into NV12
-                uint8_t *uv = o + uv_off + y * d->stride;
-                const uint8_t *u = f->data[1] + y * f->linesize[1], *v = f->data[2] + y * f->linesize[2];
-                for (int x = 0; x < w / 2; x++) { uv[2 * x] = u[x]; uv[2 * x + 1] = v[x]; }
-            }
+            for (int y = 0; y < h / 2; y++)
+                interleave_uv_nv12(o + uv_off + y * d->stride, f->data[1] + y * f->linesize[1], f->data[2] + y * f->linesize[2], w / 2);
         }
-        size = (uint32_t)(uv_off + d->stride * (h / 2));
-    } else {
-        // planar float / s16p / interleaved s16 -> interleaved s16
-        int ch = f->ch_layout.nb_channels, n = f->nb_samples;
-        int16_t *out = (int16_t *)o;
-        if (ch <= 0) { ch = 1; n = 0; }
-        if ((uint32_t)(n * ch * 2) > d->out_cap) n = (int)(d->out_cap / (ch * 2));
-        // FFmpeg reorders Vorbis 5.1 to FL FR FC LFE BL BR; the game expects Vorbis order (FL FC FR BL BR LFE)
-        // and reorders itself.
-        static const int vorbis51[6] = {0, 2, 1, 4, 5, 3};
-        bool native = ch == 6 && d->ctx->codec_id == AV_CODEC_ID_VORBIS;
-        if (f->format == AV_SAMPLE_FMT_S16) {
-            memcpy(out, f->data[0], (size_t)n * (size_t)ch * 2);
-        } else if (f->format == AV_SAMPLE_FMT_S16P) {
-            for (int i = 0; i < n; i++)
-                for (int k = 0; k < ch; k++) {
-                    int src = native ? vorbis51[k] : k;
-                    out[i * ch + k] = ((const int16_t *)f->data[src])[i];
-                }
-        } else {
-            for (int i = 0; i < n; i++)
-                for (int k = 0; k < ch; k++) {
-                    int src = native ? vorbis51[k] : k;
-                    float s = f->format == AV_SAMPLE_FMT_FLTP ? ((const float *)f->data[src])[i] : 0.0f;
-                    if (s > 1.0f) s = 1.0f;
-                    if (s < -1.0f) s = -1.0f;
-                    out[i * ch + k] = (int16_t)(s * 32767.0f);
-                }
-        }
-        size = (uint32_t)(n * ch * 2);
+        return (uint32_t)(uv_off + d->stride * (h / 2));
     }
+    // planar float / s16p / interleaved s16 -> interleaved s16
+    int ch = f->ch_layout.nb_channels, n = f->nb_samples;
+    int16_t *out = (int16_t *)o;
+    if (ch <= 0) { ch = 1; n = 0; }
+    if ((uint32_t)(n * ch * 2) > d->out_cap) n = (int)(d->out_cap / (ch * 2));
+    // FFmpeg reorders Vorbis 5.1 to FL FR FC LFE BL BR; the game expects Vorbis order (FL FC FR BL BR LFE)
+    // and reorders itself.
+    static const int vorbis51[6] = {0, 2, 1, 4, 5, 3};
+    bool native = ch == 6 && d->ctx->codec_id == AV_CODEC_ID_VORBIS;
+    if (f->format == AV_SAMPLE_FMT_S16) {
+        memcpy(out, f->data[0], (size_t)n * (size_t)ch * 2);
+    } else if (f->format == AV_SAMPLE_FMT_S16P) {
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < ch; k++) {
+                int src = native ? vorbis51[k] : k;
+                out[i * ch + k] = ((const int16_t *)f->data[src])[i];
+            }
+    } else {
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < ch; k++) {
+                int src = native ? vorbis51[k] : k;
+                float s = f->format == AV_SAMPLE_FMT_FLTP ? ((const float *)f->data[src])[i] : 0.0f;
+                if (s > 1.0f) s = 1.0f;
+                if (s < -1.0f) s = -1.0f;
+                out[i * ch + k] = (int16_t)(s * 32767.0f);
+            }
+    }
+    return (uint32_t)(n * ch * 2);
+}
+
+// Reserve an output slot under d->lock, convert outside d->lock, then publish under d->lock.
+// Caller holds emit_lock (to preserve strict output FIFO order) and must NOT hold d->lock.
+static bool emit_frame_unlocked(Decoder *d, const AVFrame *f, int64_t time, uint32_t flags, bool check_pending) {
+    int slot = -1;
+    uint8_t *o = NULL;
+    pthread_mutex_lock(&d->lock);
+    if (check_pending && d->npending) { pthread_mutex_unlock(&d->lock); return false; }
+    for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) { slot = i; break; }
+    if (slot < 0) { pthread_mutex_unlock(&d->lock); return false; }
     d->out_busy[slot] = true;
+    o = d->out_mem[slot];
+    pthread_mutex_unlock(&d->lock);
+
+    uint32_t size = o ? convert_frame_to_buf(d, f, o, flags) : 0;
+
+    pthread_mutex_lock(&d->lock);
     d->out_size[slot] = size;
-    d->ready[d->nready++] = (OutReady){slot, time, flags};
+    if (d->nready < NOUT) d->ready[d->nready++] = (OutReady){slot, time, flags};
+    pthread_mutex_unlock(&d->lock);
     return true;
 }
 
-// Emit queued frames (and a pending end-of-stream marker) into free output slots.
-static bool flush_pending(Decoder *d) {
+// Emit queued frames (and a pending end-of-stream marker) into free output slots without holding d->lock across conversion.
+static bool flush_pending_unlocked(Decoder *d) {
     bool any = false;
-    while (d->npending && emit_frame(d, d->pending[0], d->pending_time[0], 0)) {
-        av_frame_free(&d->pending[0]);
-        memmove(d->pending, d->pending + 1, (d->npending - 1) * sizeof d->pending[0]);
-        memmove(d->pending_time, d->pending_time + 1, (d->npending - 1) * sizeof d->pending_time[0]);
-        d->npending--;
+    pthread_mutex_lock(&d->emit_lock);
+    for (;;) {
+        AVFrame *pf = NULL;
+        int64_t pt = 0;
+        bool emit_eos = false;
+        pthread_mutex_lock(&d->lock);
+        int slot = -1;
+        for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) { slot = i; break; }
+        if (slot < 0) { pthread_mutex_unlock(&d->lock); break; }
+        if (d->npending > 0) {
+            pf = d->pending[0];
+            pt = d->pending_time[0];
+            memmove(d->pending, d->pending + 1, (d->npending - 1) * sizeof d->pending[0]);
+            memmove(d->pending_time, d->pending_time + 1, (d->npending - 1) * sizeof d->pending_time[0]);
+            d->npending--;
+            d->out_busy[slot] = true;
+        } else if (d->eos_pending) {
+            emit_eos = true;
+            pt = d->eos_time;
+            d->eos_pending = false;
+            d->out_busy[slot] = true;
+        }
+        uint8_t *o = d->out_mem[slot];
+        pthread_mutex_unlock(&d->lock);
+
+        if (!pf && !emit_eos) break;
+        uint32_t size = o ? convert_frame_to_buf(d, pf, o, emit_eos ? MOVIE_EOS : 0) : 0;
+        if (pf) av_frame_free(&pf);
+
+        pthread_mutex_lock(&d->lock);
+        d->out_size[slot] = size;
+        if (d->nready < NOUT) d->ready[d->nready++] = (OutReady){slot, pt, emit_eos ? MOVIE_EOS : 0};
+        pthread_mutex_unlock(&d->lock);
         any = true;
     }
-    if (!d->npending && d->eos_pending && emit_frame(d, NULL, d->eos_time, MOVIE_EOS)) {
-        d->eos_pending = false;
-        any = true;
-    }
+    pthread_mutex_unlock(&d->emit_lock);
     return any;
 }
 
@@ -1057,8 +1138,12 @@ static void dec_send_input(Cpu *c) {
     int idx = (int)c->x[1], off = (int)c->x[2], size = (int)c->x[3];
     int64_t time = (int64_t)c->x[4];
     uint32_t flags = (uint32_t)c->x[5];
-    pthread_mutex_lock(&d->lock);
-    if (size > 0 && idx >= 0 && idx < NIN) {
+    bool produced = false;
+    bool signal_fmt = false;
+    bool hold_in = false;
+
+    pthread_mutex_lock(&d->codec_lock);
+    if (size > 0 && idx >= 0 && idx < NIN && d->in_mem[idx]) {
         av_packet_unref(d->pkt);
         d->pkt->data = d->in_mem[idx] + off;
         d->pkt->size = size;
@@ -1069,43 +1154,56 @@ static void dec_send_input(Cpu *c) {
     }
     if (flags & MOVIE_EOS) MILESTONE(d, MS_EOS, "end of the stream\n", d->video ? "video" : "audio");
     if (flags & MOVIE_EOS) avcodec_send_packet(d->ctx, NULL);
-    bool produced = false;
-    bool signal_fmt = false;
-    bool hold_in = false;
+
     while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
         int64_t t = d->frame->pts != AV_NOPTS_VALUE ? d->frame->pts : time;
         if (d->video && d->frame->width > 0 && d->frame->height > 0 &&
             (!d->format_notified || d->frame->width != d->notified_w || d->frame->height != d->notified_h)) {
+            pthread_mutex_lock(&d->lock);
             d->width = d->frame->width;
             d->height = d->frame->height;
             d->stride = (d->width + 255) & ~255;
             d->format_notified = true;
             d->notified_w = d->width;
             d->notified_h = d->height;
+            pthread_mutex_unlock(&d->lock);
             signal_fmt = true;
         }
-        // keep order: queue behind anything already pending
-        if (d->npending || !emit_frame(d, d->frame, t, 0)) {
+        pthread_mutex_lock(&d->emit_lock);
+        bool emitted = emit_frame_unlocked(d, d->frame, t, 0, true);
+        pthread_mutex_unlock(&d->emit_lock);
+        if (!emitted) {
+            pthread_mutex_lock(&d->lock);
             if (d->npending < NPENDING) {
                 d->pending[d->npending] = av_frame_clone(d->frame);
                 d->pending_time[d->npending++] = t;
             } else {
                 LOG("[movie] output queue full, dropping frame\n");
             }
+            pthread_mutex_unlock(&d->lock);
         }
         n_frames++;
         MILESTONE(d, MS_FRAME, "first frame decoded (%dx%d, format %d)\n", d->video ? "video" : "audio",
                   d->frame->width, d->frame->height, d->frame->format);
         produced = true;
     }
-    if (flags & MOVIE_EOS) { d->eos_pending = true; d->eos_time = time; }
-    produced |= flush_pending(d);
+    if (flags & MOVIE_EOS) {
+        pthread_mutex_lock(&d->lock);
+        d->eos_pending = true;
+        d->eos_time = time;
+        pthread_mutex_unlock(&d->lock);
+    }
+    produced |= flush_pending_unlocked(d);
+
+    pthread_mutex_lock(&d->lock);
     if (d->video && produced && !d->format_acked && d->events[2]) {
         signal_fmt = true;
         hold_in = true;
     }
     if (idx >= 0 && idx < NIN) d->in_busy[idx] = false;
     pthread_mutex_unlock(&d->lock);
+    pthread_mutex_unlock(&d->codec_lock);
+
     if (signal_fmt) {
         MILESTONE(d, MS_FMT_CHG, "format changed signaled (%dx%d)\n", d->video ? "video" : "audio", d->width, d->height);
         dec_signal(c, d, 2);
@@ -1168,16 +1266,21 @@ static void dec_get_output_buffer(Cpu *c) {
         int w = d->width ? d->width : 1280, h = d->height ? d->height : 720;
         uint64_t tight_nv12 = (uint64_t)w * h * 3 / 2;
         uint32_t n;
-        plat_write_prepare((uint64_t)(uintptr_t)dst, room);
         if (room >= tight_nv12 && (room == tight_nv12 || !g_movie_queried_nv12_stride)) {
+            n = (uint32_t)tight_nv12;
+            plat_write_prepare((uint64_t)(uintptr_t)dst, n);
             // When the game did not query nv12-y-stride / nv12-uv-offset (or provided an exact w*h*1.5 buffer),
             // write tightly-packed NV12 (w*h luma rows followed immediately by w*(h/2) chroma rows).
-            const uint8_t *uv = d->out_mem[i] + (size_t)d->stride * ((h + 15) & ~15);
-            for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, d->out_mem[i] + (size_t)y * d->stride, w);
-            for (int y = 0; y < h / 2; y++) memcpy(dst + (size_t)w * h + (size_t)y * w, uv + (size_t)y * d->stride, w);
-            n = (uint32_t)tight_nv12;
+            if (d->stride == w && ((h + 15) & ~15) == h) {
+                memcpy(dst, d->out_mem[i], n);
+            } else {
+                const uint8_t *uv = d->out_mem[i] + (size_t)d->stride * ((h + 15) & ~15);
+                for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, d->out_mem[i] + (size_t)y * d->stride, w);
+                for (int y = 0; y < h / 2; y++) memcpy(dst + (size_t)w * h + (size_t)y * w, uv + (size_t)y * d->stride, w);
+            }
         } else {
             n = d->out_size[i] < room ? d->out_size[i] : (uint32_t)room;
+            plat_write_prepare((uint64_t)(uintptr_t)dst, n);
             memcpy(dst, d->out_mem[i], n);
         }
         static int nlog;
@@ -1203,12 +1306,12 @@ static void dec_release_output(Cpu *c) {
     int i = (int)c->x[1];
     n_rel_out++;
     MILESTONE(d, MS_REL_OUT, "first output released\n", d->video ? "video" : "audio");
-    // Mark output slot free and flush pending frames BEFORE signaling input event
-    // so a woken input thread does not observe stale out_busy[i] == true.
+    // Mark output slot free quickly under d->lock, then flush any pending frames without blocking FFmpeg decode.
     pthread_mutex_lock(&d->lock);
     if (i >= 0 && i < NOUT) d->out_busy[i] = false;
-    bool produced = flush_pending(d);
+    bool has_pending = d->npending > 0 || d->eos_pending;
     pthread_mutex_unlock(&d->lock);
+    bool produced = has_pending ? flush_pending_unlocked(d) : false;
     dec_signal(c, d, 0);  // input may be accepted again
     if (produced) dec_signal(c, d, 1);
     c->x[0] = 0;
@@ -1218,6 +1321,8 @@ static void dec_dtor(Cpu *c) {
     Decoder *d = self_state(c);
     if (!d) { c->x[0] = 0; return; }
     dec_stop(c);
+    pthread_mutex_lock(&d->codec_lock);
+    pthread_mutex_lock(&d->emit_lock);
     pthread_mutex_lock(&d->lock);
     if (d->ctx) avcodec_free_context(&d->ctx);
     for (int i = 0; i < NIN; i++) buf_put(d->in_mem[i], d->in_cap), d->in_mem[i] = NULL;
@@ -1229,6 +1334,8 @@ static void dec_dtor(Cpu *c) {
     if (d->sws) sws_freeContext(d->sws), d->sws = NULL;
     free(d->rgba), d->rgba = NULL;
     pthread_mutex_unlock(&d->lock);
+    pthread_mutex_unlock(&d->emit_lock);
+    pthread_mutex_unlock(&d->codec_lock);
     movie_track(1, d, false);  // (d itself stays: the game's object may still point at it)
     c->x[0] = 0;
 }
@@ -1271,6 +1378,9 @@ HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11Dec
     Decoder *d = calloc(1, sizeof *d);
     movie_track(1, d, true);
     pthread_mutex_init(&d->lock, NULL);
+    pthread_mutex_init(&d->codec_lock, NULL);
+    pthread_mutex_init(&d->emit_lock, NULL);
+    pthread_mutex_init(&d->event_lock, NULL);
     self[0] = vt;
     self[1] = (uint64_t)(uintptr_t)d;
 }
