@@ -6442,6 +6442,14 @@ static bool gres_init(void) {
                                   .flags = (getenv("LARECOMP_GA_UNCACHED") ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
                                                                            : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT) |
                                            VMA_ALLOCATION_CREATE_MAPPED_BIT};  // (LARECOMP_GA_UNCACHED=1, a test)
+#ifdef __ANDROID__
+    // ARM Mali (vendor 0x13B5) exposes type 0x7 (uncached coherent) and type 0xb (cached non-coherent);
+    // prefer HOST_CACHED so CPU reads (ga_load_copy memcmp, write-back) do not crawl on uncached memory.
+    // ga_noncoherent automatically enables ga_flush_dirty() / ga_invalidate().
+    if (!getenv("LARECOMP_GA_UNCACHED") && g_vk.props.vendorID == 0x13B5) {
+        ai.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
+#endif
     if (getenv("LARECOMP_GA_NONCOHERENT")) {  // (a test: Mali's case on an Adreno - a cached type that isn't coherent)
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
@@ -10195,10 +10203,42 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
-    uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
     uint32_t nz = (uint32_t)rg[5];
-    VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
+#ifdef __ANDROID__
+    if (b->bc_vf) {
+        if (!wb || !hb || !nz || (uint32_t)level >= b->levels || rg[2] < 0) return;
+        static int nlog;
+        if (nlog++ < 4)
+            LOG("[vk] buffer -> BC texture decoded on CPU (nvn %#x -> vk %d, %ux%u lv%d)\n",
+                t->format, (int)b->format, t->width, t->height, level);
+        uint64_t tight_row = (uint64_t)wb * fi->bpb;
+        uint64_t slice_bytes = tight_row * hb;
+        static uint8_t *bc_copy_scratch;
+        static size_t bc_copy_scratch_cap;
+        if (row != tight_row && slice_bytes > bc_copy_scratch_cap) {
+            uint8_t *next = realloc(bc_copy_scratch, (size_t)slice_bytes);
+            if (!next) return;
+            bc_copy_scratch = next;
+            bc_copy_scratch_cap = (size_t)slice_bytes;
+        }
+        for (uint32_t z = 0; z < nz; z++) {
+            const uint8_t *slice_src = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img);
+            const uint8_t *blocks = slice_src;
+            if (row != tight_row) {
+                for (uint32_t y = 0; y < hb; y++)
+                    memcpy(bc_copy_scratch + (uint64_t)y * tight_row, slice_src + (uint64_t)y * row, tight_row);
+                blocks = bc_copy_scratch;
+            }
+            uint32_t dst_layer = array ? (uint32_t)rg[2] + z : 0;
+            int32_t dst_z = array ? 0 : rg[2] + (int32_t)z;
+            if (dst_layer >= b->layers) continue;
+            vk_bc_upload_region(b, blocks, wb, hb, fi->bpb, (uint32_t)level, dst_layer,
+                                rg[0], rg[1], dst_z, (uint32_t)rg[3], (uint32_t)rg[4], false, NULL);
+        }
+        return;
+    }
+#endif
+    uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
     uint64_t out_row = (uint64_t)wb * out_bpb;
     VkSpan s = vk_transient(out_row * hb * nz, 16);
     for (uint32_t z = 0; z < nz; z++)
@@ -10208,6 +10248,9 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
             if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
             else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
         }
+    // Fetch cb after vk_transient() so an overflow submission never leaves a stale command buffer.
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},

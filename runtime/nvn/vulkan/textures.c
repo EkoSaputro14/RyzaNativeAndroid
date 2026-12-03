@@ -618,25 +618,46 @@ static uint32_t level_h(const TexBackend *b, uint32_t lv) { uint32_t v = b->heig
 #ifdef __ANDROID__
 static void bc_shadow_destroy(TexBackend *b);
 
-// wb x hb blocks of a BC texture the GPU lacks (bsize bytes each, rows of blocks) decoded into level lv of its image,
-// at layer (3D: slice z); the decoded size. *decode_ns (when given): the decode's time.
-static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
-                                 uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
+// wb x hb blocks of a BC texture the GPU lacks (bsize bytes each, rows of blocks) decoded into a sub-region
+// of level lv of its image, at layer (3D: slice dst_z); returns the decoded staging size. *decode_ns (when given): decode time.
+uint64_t vk_bc_upload_region(TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
+                             uint32_t bsize, uint32_t lv, uint32_t layer,
+                             int32_t dst_x, int32_t dst_y, int32_t dst_z,
+                             uint32_t ext_w, uint32_t ext_h, bool use_upload_cb, uint64_t *decode_ns) {
+    if (!b || !b->bc_vf || !blocks || !wb || !hb || !ext_w || !ext_h || lv >= b->levels) return 0;
     uint32_t bpp;
     bc_target(b->bc_vf, &bpp);
     uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
+    // Stage before acquiring cb: vk_transient() may overflow and submit the pending upload/main cb.
     VkSpan s = vk_transient(out_size, 16);
     uint64_t decode_start = decode_ns ? SDL_GetTicksNS() : 0;
     if (bpp) bc_decode(b->bc_vf, blocks, wb, hb, bsize, s.ptr, bpp);
     else bc1_to_astc(blocks, s.ptr, (uint64_t)wb * hb);
     if (decode_ns) *decode_ns = SDL_GetTicksNS() - decode_start;
     uint32_t iw = level_w(b, lv), ih = level_h(b, lv);
+    if (dst_x < 0 || dst_y < 0 || (uint32_t)dst_x >= iw || (uint32_t)dst_y >= ih) return out_size;
+    uint32_t cw = ext_w, ch = ext_h;
+    if (cw > wb * 4) cw = wb * 4;
+    if (ch > hb * 4) ch = hb * 4;
+    if ((uint32_t)dst_x + cw > iw) cw = iw - (uint32_t)dst_x;
+    if ((uint32_t)dst_y + ch > ih) ch = ih - (uint32_t)dst_y;
+    if (!cw || !ch) return out_size;
+    VkCommandBuffer cb = use_upload_cb ? vk_upload_cmd() : vk_cmd();
+    if (!use_upload_cb) vk_full_barrier(cb);
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * 4, .bufferImageHeight = hb * 4,
-                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1}, .imageOffset = {0, 0, (int32_t)z},
-                            .imageExtent = {iw < wb * 4 ? iw : wb * 4, ih < hb * 4 ? ih : hb * 4, 1}};
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
+                            .imageOffset = {dst_x, dst_y, dst_z},
+                            .imageExtent = {cw, ch, 1}};
     vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, lv);
     vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     return out_size;
+}
+
+static uint64_t bc_upload_blocks(TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
+                                 uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z,
+                                 bool use_upload_cb, uint64_t *decode_ns) {
+    return vk_bc_upload_region(b, blocks, wb, hb, bsize, lv, layer, 0, 0, (int32_t)z,
+                               wb * 4, hb * 4, use_upload_cb, decode_ns);
 }
 #endif
 
@@ -1296,7 +1317,8 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 }
                 uint64_t decode_ns = 0;
                 uint64_t t_bc0 = plat_now_ns();
-                uint64_t out_size = bc_upload_blocks(cb, b, blocks, l.wb, l.hb, bsize, lv, layer, 0, &decode_ns);
+                uint64_t out_size = bc_upload_blocks(b, blocks, l.wb, l.hb, bsize, lv, layer, 0, true, &decode_ns);
+                cb = vk_upload_cmd();
                 uint64_t bc_total_ns = plat_now_ns() - t_bc0;
                 deswizzle_ns += decode_ns;
                 if (bc_total_ns > decode_ns) commit_ns += bc_total_ns - decode_ns;
@@ -1915,13 +1937,13 @@ static void bc_shadow_resolve(TexBackend *b) {
         renderer_flush();  // (the blocks on the CPU right after)
         vk_readback_ready(total);
         uint64_t t1 = SDL_GetTicksNS();
-        cb = vk_cmd();
         for (uint32_t i = 0; i < n; i++) {
             const VkBufferImageCopy *r = &rg[i];
-            bc_upload_blocks(cb, b, (const uint8_t *)rb.ptr + (r->bufferOffset - rb.off), r->imageExtent.width,
+            bc_upload_blocks(b, (const uint8_t *)rb.ptr + (r->bufferOffset - rb.off), r->imageExtent.width,
                              r->imageExtent.height, s->bsize, r->imageSubresource.mipLevel,
-                             r->imageSubresource.baseArrayLayer, (uint32_t)r->imageOffset.z, NULL);
+                             r->imageSubresource.baseArrayLayer, (uint32_t)r->imageOffset.z, false, NULL);
         }
+        cb = vk_cmd();
         vk_full_barrier(cb);
         // (each decode: the GPU waited for - the render thread blocked - and the CPU's decode; the first 8, then every 64th)
         static uint64_t nres;

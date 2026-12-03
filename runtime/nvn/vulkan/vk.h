@@ -174,6 +174,10 @@ VkImageView vk_dummy_view(int textype);
 // views[i] when has_view[i]; outside any pass, before anything reads them; waits for the GPU).
 VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *fmt, uint32_t *w, uint32_t *h);
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
+uint64_t vk_bc_upload_region(TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
+                             uint32_t bsize, uint32_t lv, uint32_t layer,
+                             int32_t dst_x, int32_t dst_y, int32_t dst_z,
+                             uint32_t ext_w, uint32_t ext_h, bool use_upload_cb, uint64_t *decode_ns);
 #endif
 VkSampler vk_sampler(NvnSamplerDesc *d);
 VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth comparison: for non-shadow lookups)

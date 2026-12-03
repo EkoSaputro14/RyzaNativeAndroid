@@ -959,11 +959,13 @@ void plat_terminate(void) { _exit(0); }
 // the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
+static _Atomic int g_thermal_status = -1;
 
 JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
                                                                             jfloat headroom) {
     (void)env, (void)cls;
+    atomic_store_explicit(&g_thermal_status, (int)thermal, memory_order_relaxed);
     pthread_mutex_lock(&g_ds_lock);
     g_ds.batt_temp_c = batt_temp_c;
     g_ds.batt_pct = batt_pct;
@@ -1314,7 +1316,7 @@ void plat_refresh_fast_affinity(void) {
                                                  memory_order_relaxed, memory_order_relaxed))
         return;
 
-    long little_cur_max = 0, fast_cur_max = 0;
+    long little_cur_max = 0, little_cap_max = 0, fast_cur_max = 0, fast_cap_max = 0;
     long gold_cur_max = 0, gold_cap_max = 0, prime_cur_max = 0, prime_cap_max = 0;
     int gold_on = 0, prime_on = 0;
     cpu_set_t online_fast, online_gold, online_all;
@@ -1332,16 +1334,18 @@ void plat_refresh_fast_affinity(void) {
         snprintf(pcur, sizeof pcur, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", c);
         snprintf(pcap, sizeof pcap, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", c);
         long cur = read_cpu_long(pcur);
+        long cap = read_cpu_long(pcap);
 
         if (CPU_ISSET(c, &g_little_cores) || (c < 4 && !CPU_ISSET(c, &g_fast_cores))) {
             if (cur > little_cur_max) little_cur_max = cur;
+            if (cap > little_cap_max) little_cap_max = cap;
         }
         if (!CPU_ISSET(c, &g_fast_cores)) continue;
 
-        long cap = read_cpu_long(pcap);
         CPU_SET(c, &online_fast);
         if (c < 64) online_fast_mask |= (1ull << c);
         if (cur > fast_cur_max) fast_cur_max = cur;
+        if (cap > fast_cap_max) fast_cap_max = cap;
 
         if (CPU_ISSET(c, &g_prime_cores)) {
             prime_on++;
@@ -1356,15 +1360,58 @@ void plat_refresh_fast_affinity(void) {
         }
     }
 
+    int thermal = atomic_load_explicit(&g_thermal_status, memory_order_relaxed);
+    static int prime_cur_low_streak = 0, fb_cur_low_streak = 0, fb_cur_ok_streak = 0;
+
     bool avoid_prime = false;
     if (g_prime_cnt > 0 && gold_on > 0) {
-        if (prime_on == 0) avoid_prime = true;
-        else if (prime_cap_max > 0 && gold_cap_max > 0 && prime_cap_max + 150000 < gold_cap_max) avoid_prime = true;
-        else if (prime_cur_max > 0 && gold_cur_max > 0 && prime_cur_max + 200000 < gold_cur_max && prime_cur_max < 1500000)
+        if (prime_on == 0) {
             avoid_prime = true;
+            prime_cur_low_streak = 0;
+        } else if (prime_cap_max > 0 && gold_cap_max > 0) {
+            avoid_prime = (prime_cap_max + 150000 < gold_cap_max);
+            prime_cur_low_streak = 0;
+        } else if (thermal >= 2) {
+            bool cur_low = (prime_cur_max > 0 && gold_cur_max > 0 &&
+                            prime_cur_max + 200000 < gold_cur_max && prime_cur_max < 1500000);
+            if (cur_low) {
+                prime_cur_low_streak++;
+            } else {
+                prime_cur_low_streak = 0;
+            }
+            if (g_prime_avoided) {
+                avoid_prime = (prime_cur_max > 0 && prime_cur_max < 1500000);
+            } else {
+                avoid_prime = (prime_cur_low_streak >= 4);
+            }
+        } else {
+            // scaling_max_freq unreadable (cap==0, e.g. MediaTek SELinux) and thermal is normal/light/unknown:
+            // low scaling_cur_freq reflects idle DVFS ramp-down, not thermal throttling.
+            prime_cur_low_streak = 0;
+            avoid_prime = false;
+        }
     }
 
-    bool fallback_all = (fast_cur_max > 0 && little_cur_max > 0 && fast_cur_max < little_cur_max);
+    bool fallback_all = false;
+    if (fast_cap_max > 0 && little_cap_max > 0) {
+        fallback_all = (fast_cap_max < little_cap_max);
+        fb_cur_low_streak = 0;
+        fb_cur_ok_streak = 0;
+    } else if (thermal >= 0 && thermal < 2) {
+        fb_cur_low_streak = 0;
+        fb_cur_ok_streak = 0;
+        fallback_all = false;
+    } else {
+        bool cur_slower = (fast_cur_max > 0 && little_cur_max > 0 && fast_cur_max < little_cur_max);
+        if (cur_slower) {
+            fb_cur_low_streak++;
+            fb_cur_ok_streak = 0;
+        } else {
+            fb_cur_ok_streak++;
+            fb_cur_low_streak = 0;
+        }
+        fallback_all = g_all_fallback ? (fb_cur_ok_streak < 2) : (fb_cur_low_streak >= 4);
+    }
 
     cpu_set_t target;
     uint64_t target_mask;
