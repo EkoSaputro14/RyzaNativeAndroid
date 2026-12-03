@@ -749,6 +749,9 @@ typedef struct {
     int64_t eos_time;
     bool stopped;  // Stop / destroyed: no more events (see dec_stop)
     bool playing;  // a started video decoder, counted in g_movie_playing
+    bool format_notified;
+    bool format_acked;
+    int notified_w, notified_h;
     uint32_t seen;  // the milestones logged (milestone)
     pthread_mutex_t lock;
 } Decoder;
@@ -756,7 +759,7 @@ typedef struct {
 // Each decoder's first start, input, decoded frame, output... logged once, always: a movie that freezes the game
 // (the Great Plateau tower's on an Adreno 840, issue #22) shows in a user's log how far it got.
 enum { MS_START = 1, MS_ACQ_IN = 2, MS_SEND = 4, MS_FRAME = 8, MS_ACQ_OUT = 16, MS_GET_OUT = 32, MS_REL_OUT = 64,
-       MS_EOS = 128, MS_SEND_ERR = 256 };
+       MS_EOS = 128, MS_SEND_ERR = 256, MS_FMT_CHG = 512, MS_FMT_GET = 1024 };
 static bool milestone(Decoder *d, uint32_t bit) {
     if (__atomic_fetch_or(&d->seen, bit, __ATOMIC_RELAXED) & bit) return false;
     return true;
@@ -853,7 +856,27 @@ static void dec_output_format(Decoder *d, MediaData *m) {
     }
 }
 
-static void dec_get_output_format(Cpu *c) { dec_output_format(self_state(c), md(c->x[1])); c->x[0] = 0; }
+static void dec_get_output_format(Cpu *c) {
+    Decoder *d = self_state(c);
+    dec_output_format(d, md(c->x[1]));
+    if (d) {
+        bool resume = false;
+        bool has_ready = false;
+        pthread_mutex_lock(&d->lock);
+        d->format_acked = true;
+        d->notified_w = d->width;
+        d->notified_h = d->height;
+        resume = !d->stopped;
+        has_ready = d->nready > 0;
+        pthread_mutex_unlock(&d->lock);
+        MILESTONE(d, MS_FMT_GET, "GetOutputFormat queried (%dx%d)\n", d->video ? "video" : "audio", d->width, d->height);
+        if (resume) {
+            dec_signal(c, d, 0);
+            if (has_ready) dec_signal(c, d, 1);
+        }
+    }
+    c->x[0] = 0;
+}
 static void dec_get_output_buffer_format(Cpu *c) { dec_output_format(self_state(c), md(c->x[2])); c->x[0] = 0; }
 
 // Video decoders started and not stopped: a movie is playing. The game shows one of its pictures per frame, so the
@@ -864,9 +887,21 @@ static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
     pthread_mutex_lock(&d->lock);
     d->stopped = false;
+    d->format_notified = false;
+    d->format_acked = false;
+    bool notify_fmt = d->video && d->width > 0 && d->height > 0 && d->events[2] != 0;
+    if (notify_fmt) {
+        d->format_notified = true;
+        d->notified_w = d->width;
+        d->notified_h = d->height;
+    }
     if (d->video && !d->playing) d->playing = true, __atomic_add_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&d->lock);
     MILESTONE(d, MS_START, "started\n", d->video ? "video" : "audio");
+    if (notify_fmt) {
+        MILESTONE(d, MS_FMT_CHG, "format changed signaled (%dx%d)\n", d->video ? "video" : "audio", d->width, d->height);
+        dec_signal(c, d, 2);
+    }
     dec_signal(c, d, 0);  // all input buffers are free
     c->x[0] = 0;
 }
@@ -1035,8 +1070,20 @@ static void dec_send_input(Cpu *c) {
     if (flags & MOVIE_EOS) MILESTONE(d, MS_EOS, "end of the stream\n", d->video ? "video" : "audio");
     if (flags & MOVIE_EOS) avcodec_send_packet(d->ctx, NULL);
     bool produced = false;
+    bool signal_fmt = false;
+    bool hold_in = false;
     while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
         int64_t t = d->frame->pts != AV_NOPTS_VALUE ? d->frame->pts : time;
+        if (d->video && d->frame->width > 0 && d->frame->height > 0 &&
+            (!d->format_notified || d->frame->width != d->notified_w || d->frame->height != d->notified_h)) {
+            d->width = d->frame->width;
+            d->height = d->frame->height;
+            d->stride = (d->width + 255) & ~255;
+            d->format_notified = true;
+            d->notified_w = d->width;
+            d->notified_h = d->height;
+            signal_fmt = true;
+        }
         // keep order: queue behind anything already pending
         if (d->npending || !emit_frame(d, d->frame, t, 0)) {
             if (d->npending < NPENDING) {
@@ -1053,9 +1100,17 @@ static void dec_send_input(Cpu *c) {
     }
     if (flags & MOVIE_EOS) { d->eos_pending = true; d->eos_time = time; }
     produced |= flush_pending(d);
+    if (d->video && produced && !d->format_acked && d->events[2]) {
+        signal_fmt = true;
+        hold_in = true;
+    }
     if (idx >= 0 && idx < NIN) d->in_busy[idx] = false;
     pthread_mutex_unlock(&d->lock);
-    dec_signal(c, d, 0);
+    if (signal_fmt) {
+        MILESTONE(d, MS_FMT_CHG, "format changed signaled (%dx%d)\n", d->video ? "video" : "audio", d->width, d->height);
+        dec_signal(c, d, 2);
+    }
+    if (!hold_in) dec_signal(c, d, 0);
     if (produced) dec_signal(c, d, 1);
     c->x[0] = 0;
 }
