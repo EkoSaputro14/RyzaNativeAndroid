@@ -6,6 +6,7 @@
 #include <time.h>
 #include <errno.h>
 #ifdef __ANDROID__
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #endif
 
@@ -113,6 +114,7 @@ typedef struct {
     uint32_t wav_bytes;
     uint32_t clip_frames, clipped;  // (the output's samples past full scale: render_frame)
     uint32_t voice_starves;
+    uint64_t req_upd_max_ns;
     float peak;
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
@@ -951,7 +953,22 @@ static void *renderer_tick(void *arg) {
 #ifdef __ANDROID__
     extern void plat_thread_allow_all(void);
     plat_thread_allow_all();
-    setpriority(PRIO_PROCESS, 0, -6);
+    static const int aud_prios[] = {-16, -12, -10, -8, -6};
+    for (size_t pi = 0; pi < sizeof(aud_prios) / sizeof(aud_prios[0]); pi++) {
+        errno = 0;
+        if (setpriority(PRIO_PROCESS, 0, aud_prios[pi]) == 0) break;
+    }
+#ifdef PR_SET_TIMERSLACK
+    prctl(PR_SET_TIMERSLACK, 50000ul, 0, 0, 0);
+#endif
+    errno = 0;
+    int applied_nice = getpriority(PRIO_PROCESS, 0);
+    unsigned long applied_slack = 0;
+#ifdef PR_GET_TIMERSLACK
+    applied_slack = (unsigned long)prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+#endif
+    LOG("[audren] thread priority nice=%d timerslack=%lu ns sdl_driver=%s\n",
+        applied_nice, applied_slack, SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "none");
 #endif
     Renderer *r = arg;
     float out[2 * 4096];
@@ -976,11 +993,16 @@ static void *renderer_tick(void *arg) {
     uint32_t sdl_underruns = 0;
     int q_min = 0x7fffffff, q_max = 0;
     uint64_t last_tick_ns = 0, max_tick_ns = 0;
+    uint64_t max_ov_ns = 0, max_rlock_ns = 0, max_mix_ns = 0, max_sdl_ns = 0, max_klock_ns = 0;
+    uint32_t stalls15 = 0, drains = 0;
     uint32_t stat_frames = 0;
     double q_avg = (double)target;
     while (!r->quit) {
         if (r->stream) {
+            uint64_t q_t0 = mono_ns();
             int q = SDL_GetAudioStreamQueued(r->stream);
+            uint64_t q_dt = mono_ns() - q_t0;
+            if (q_dt > max_sdl_ns) max_sdl_ns = q_dt;
             q_avg += ((double)q - q_avg) * (1.0 / 256.0);
             if (r->elapsed_frames > 20) {
                 if (q == 0) sdl_underruns++;
@@ -988,17 +1010,22 @@ static void *renderer_tick(void *arg) {
                 if (q > q_max) q_max = q;
             }
             if (q >= target + 12 * frame_bytes) {
+                drains++;
                 drain_wait(&drain, r->stream, target + 4 * frame_bytes, period_ns, frame_bytes, &r->quit, "audren");
                 next = 0;
                 q_avg = (double)target;
             } else {
-                // Smooth EMA-filtered 5 ms PLL bounded to +-4% (pre-fills cleanly at startup)
+                // Two-tier smooth 5 ms PLL: 1.25x fast underrun recovery (< target/2), +-4% steady trim
                 uint64_t step_ns = period_ns;
-                if (r->elapsed_frames <= 20 && q < target) step_ns = (period_ns * 3) / 4;
-                else if (q_avg < (double)(target - 4 * frame_bytes)) step_ns = period_ns - period_ns / 25;
-                else if (q_avg > (double)(target + 4 * frame_bytes)) step_ns = period_ns + period_ns / 25;
+                if ((r->elapsed_frames <= 20 && q < target) || q < target / 2)
+                    step_ns = period_ns - period_ns / 5;
+                else if (q_avg < (double)(target - 4 * frame_bytes))
+                    step_ns = period_ns - period_ns / 25;
+                else if (q_avg > (double)(target + 4 * frame_bytes))
+                    step_ns = period_ns + period_ns / 25;
                 uint64_t t_now = mono_ns();
                 if (!next || t_now > next + 4 * period_ns) next = t_now;
+                uint64_t sleep_target = next > t_now ? next : 0;
                 if (next > t_now) {
 #if defined(__ANDROID__) || defined(__linux__)
                     struct timespec ts = {(time_t)(next / 1000000000ull), (long)(next % 1000000000ull)};
@@ -1008,6 +1035,11 @@ static void *renderer_tick(void *arg) {
                     struct timespec ts = {(time_t)(dt / 1000000000ull), (long)(dt % 1000000000ull)};
                     nanosleep(&ts, NULL);
 #endif
+                }
+                if (sleep_target) {
+                    uint64_t t_wake = mono_ns();
+                    if (t_wake > sleep_target && (t_wake - sleep_target) > max_ov_ns)
+                        max_ov_ns = t_wake - sleep_target;
                 }
                 next += step_ns;
             }
@@ -1022,30 +1054,48 @@ static void *renderer_tick(void *arg) {
         if (last_tick_ns && tick_ns > last_tick_ns) {
             uint64_t dt = tick_ns - last_tick_ns;
             if (dt > max_tick_ns) max_tick_ns = dt;
+            if (dt > 15000000ull) stalls15++;
         }
         last_tick_ns = tick_ns;
+        uint64_t l_t0 = mono_ns();
         pthread_mutex_lock(&r->lock);
+        uint64_t m_t0 = mono_ns();
+        if (m_t0 - l_t0 > max_rlock_ns) max_rlock_ns = m_t0 - l_t0;
         if (r->state == 0) {
             render_frame(r, out);
             r->elapsed_frames++;
         } else {
             memset(out, 0, frame_bytes);
         }
+        uint64_t m_dt = mono_ns() - m_t0;
+        if (m_dt > max_mix_ns) max_mix_ns = m_dt;
         uint32_t starved_win = 0;
+        uint64_t ru_max_ns = 0;
         if (++stat_frames >= 1000) {
             starved_win = r->voice_starves;
             r->voice_starves = 0;
+            ru_max_ns = r->req_upd_max_ns;
+            r->req_upd_max_ns = 0;
         }
         pthread_mutex_unlock(&r->lock);
-        if (r->stream) { apply_gain(r->stream); SDL_PutAudioStreamData(r->stream, out, frame_bytes); }
+        if (r->stream) {
+            uint64_t sdl_t0 = mono_ns();
+            apply_gain(r->stream);
+            SDL_PutAudioStreamData(r->stream, out, frame_bytes);
+            uint64_t sdl_dt = mono_ns() - sdl_t0;
+            if (sdl_dt > max_sdl_ns) max_sdl_ns = sdl_dt;
+        }
         if (r->wav && r->state == 0) {
             fwrite(out, 1, frame_bytes, r->wav);
             r->wav_bytes += frame_bytes;
             if ((r->elapsed_frames & 255) == 0) { wav_header(r->wav, r->wav_bytes); fflush(r->wav); }
         }
+        uint64_t k_t0 = mono_ns();
         pthread_mutex_lock(&g_klock);
         kernel_signal(r->event);
         pthread_mutex_unlock(&g_klock);
+        uint64_t k_dt = mono_ns() - k_t0;
+        if (k_dt > max_klock_ns) max_klock_ns = k_dt;
         if (stat_frames >= 1000) {
 #ifndef LARECOMP_NO_FFMPEG
             int mp = __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED);
@@ -1055,14 +1105,19 @@ static void *renderer_tick(void *arg) {
             if (mp > 0 || sdl_underruns > 0 || starved_win > 0) {
                 int lo = q_min == 0x7fffffff ? 0 : q_min / smp_bytes;
                 int hi = q_max / smp_bytes;
-                LOG("[audren] health 5s: sdl_underruns=%u voice_starves=%u q_smp=%d..%d target=%d max_tick=%.1fms\n",
-                    sdl_underruns, starved_win, lo, hi, target / smp_bytes, (double)max_tick_ns / 1e6);
+                LOG("[audren] health 5s: sdl_underruns=%u voice_starves=%u q_smp=%d..%d target=%d max_tick=%.1fms (stalls15=%u drains=%u ov=%.1f rlock=%.1f mix=%.1f sdl=%.1f klock=%.1f ru=%.1f)\n",
+                    sdl_underruns, starved_win, lo, hi, target / smp_bytes, (double)max_tick_ns / 1e6,
+                    stalls15, drains, (double)max_ov_ns / 1e6, (double)max_rlock_ns / 1e6,
+                    (double)max_mix_ns / 1e6, (double)max_sdl_ns / 1e6, (double)max_klock_ns / 1e6,
+                    (double)ru_max_ns / 1e6);
             }
             stat_frames = 0;
             sdl_underruns = 0;
             q_min = 0x7fffffff;
             q_max = 0;
             max_tick_ns = 0;
+            max_ov_ns = max_rlock_ns = max_mix_ns = max_sdl_ns = max_klock_ns = 0;
+            stalls15 = drains = 0;
         }
     }
     return NULL;
@@ -1257,6 +1312,7 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
     oh[0] = h[0];
     uint32_t o = 0x40;
     pthread_mutex_lock(&r->lock);
+    uint64_t ru_t0 = mono_ns();
     // memory pools: acknowledge attach/detach requests
     const uint8_t *pin = ip + 0x40 + behavior_sz;
     oh[2] = npools * 0x10;
@@ -1351,6 +1407,8 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
         }
     }
     uint64_t elapsed = r->elapsed_frames;
+    uint64_t ru_dt = mono_ns() - ru_t0;
+    if (ru_dt > r->req_upd_max_ns) r->req_upd_max_ns = ru_dt;
     pthread_mutex_unlock(&r->lock);
     oh[8] = perf_sz || rev >= 9 ? 0x10 : 0;  // (the REV9+ SDK always reads a 0x10-byte performance status)
     o += oh[8];
