@@ -875,7 +875,7 @@ typedef struct {
 // Each decoder's first start, input, decoded frame, output... logged once, always: a movie that freezes the game
 // (the Great Plateau tower's on an Adreno 840, issue #22) shows in a user's log how far it got.
 enum { MS_START = 1, MS_ACQ_IN = 2, MS_SEND = 4, MS_FRAME = 8, MS_ACQ_OUT = 16, MS_GET_OUT = 32, MS_REL_OUT = 64,
-       MS_EOS = 128, MS_SEND_ERR = 256, MS_FMT_CHG = 512, MS_FMT_GET = 1024 };
+       MS_EOS = 128, MS_SEND_ERR = 256, MS_FMT_CHG = 512, MS_FMT_GET = 1024, MS_AUD_COPY = 2048 };
 static bool milestone(Decoder *d, uint32_t bit) {
     if (__atomic_fetch_or(&d->seen, bit, __ATOMIC_RELAXED) & bit) return false;
     return true;
@@ -1163,7 +1163,9 @@ static uint32_t convert_frame_to_buf(const Decoder *d, const AVFrame *f, uint8_t
         for (int i = 0; i < n; i++)
             for (int k = 0; k < ch; k++) {
                 int src = native ? vorbis51[k] : k;
-                float s = f->format == AV_SAMPLE_FMT_FLTP ? ((const float *)f->data[src])[i] : 0.0f;
+                float s = f->format == AV_SAMPLE_FMT_FLTP ? ((const float *)f->data[src])[i]
+                        : f->format == AV_SAMPLE_FMT_FLT  ? ((const float *)f->data[0])[i * ch + src]
+                        : 0.0f;
                 if (s > 1.0f) s = 1.0f;
                 if (s < -1.0f) s = -1.0f;
                 out[i * ch + k] = (int16_t)(s * 32767.0f);
@@ -1398,6 +1400,24 @@ static void dec_get_output_buffer(Cpu *c) {
             if (nlog == 1) nvn_log_textures_over(b->base, b->base + b->capacity);
         }
         b->size = (int32_t)n;
+        c->x[0] = 0;
+        return;
+    }
+    if (!d->video && movie_ptr_ok(b->base) && b->capacity > 0) {
+        // Caller supplied its own PCM destination buffer (e.g. Ryza MovieAudioRenderer: SetDataAndCapacity +
+        // SetRange, reads only buf.Size(), releases the output index, then copies from its own base pointer).
+        uint64_t off = (uint64_t)(b->offset > 0 ? b->offset : 0);
+        uint64_t room = off < b->capacity ? b->capacity - off : 0;
+        uint8_t *dst = (uint8_t *)(uintptr_t)(b->base + off);
+        uint32_t n = d->out_size[i] < room ? d->out_size[i] : (uint32_t)room;
+        if (n > 0) {
+            plat_write_prepare((uint64_t)(uintptr_t)dst, n);
+            memcpy(dst, d->out_mem[i], n);
+        }
+        b->size = (int32_t)n;
+        MILESTONE(d, MS_AUD_COPY, "copied first %u PCM bytes into guest buffer %llx (cap %llu, off %llu)\n",
+                  "audio", n, (unsigned long long)b->base, (unsigned long long)b->capacity,
+                  (unsigned long long)off);
         c->x[0] = 0;
         return;
     }
