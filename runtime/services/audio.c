@@ -961,12 +961,12 @@ static void *renderer_tick(void *arg) {
     uint64_t period_ns = (uint64_t)N * 1000000000ull / (r->sample_rate ? r->sample_rate : 48000);
     uint64_t next = 0;
     struct timespec now;
-    int target = 8 * frame_bytes;  // >= 40 ms minimum queued audio ahead of device pulls
+    int target = 12 * frame_bytes;  // >= 60 ms minimum queued audio ahead of device pulls
     if (r->stream) {
         SDL_AudioSpec dev;
         int dev_frames = 0;
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(r->stream), &dev, &dev_frames) && dev_frames > 0) {
-            int t = (3 * dev_frames * (int)r->sample_rate / (dev.freq ? dev.freq : 48000) + 2 * (int)N) * smp_bytes;
+            int t = (4 * dev_frames * (int)r->sample_rate / (dev.freq ? dev.freq : 48000) + 2 * (int)N) * smp_bytes;
             if (t > target) target = t;
             LOG("[audren] device %d Hz, %d frames/period; queue target %d samples\n", dev.freq, dev_frames,
                 target / smp_bytes);
@@ -977,22 +977,26 @@ static void *renderer_tick(void *arg) {
     int q_min = 0x7fffffff, q_max = 0;
     uint64_t last_tick_ns = 0, max_tick_ns = 0;
     uint32_t stat_frames = 0;
+    double q_avg = (double)target;
     while (!r->quit) {
         if (r->stream) {
             int q = SDL_GetAudioStreamQueued(r->stream);
+            q_avg += ((double)q - q_avg) * (1.0 / 256.0);
             if (r->elapsed_frames > 20) {
                 if (q == 0) sdl_underruns++;
                 if (q < q_min) q_min = q;
                 if (q > q_max) q_max = q;
             }
-            if (q >= target + 2 * frame_bytes) {
-                drain_wait(&drain, r->stream, target + frame_bytes, period_ns, frame_bytes, &r->quit, "audren");
+            if (q >= target + 12 * frame_bytes) {
+                drain_wait(&drain, r->stream, target + 4 * frame_bytes, period_ns, frame_bytes, &r->quit, "audren");
                 next = 0;
+                q_avg = (double)target;
             } else {
-                // Keep steady ~5 ms DSP cadence (never burst 4 frames at once on 20 ms AAudio pulls)
+                // Smooth EMA-filtered 5 ms PLL bounded to +-4% (pre-fills cleanly at startup)
                 uint64_t step_ns = period_ns;
-                if (q < target - 2 * frame_bytes) step_ns = period_ns / 2;
-                else if (q > target) step_ns = period_ns + period_ns / 5;
+                if (r->elapsed_frames <= 20 && q < target) step_ns = (period_ns * 3) / 4;
+                else if (q_avg < (double)(target - 4 * frame_bytes)) step_ns = period_ns - period_ns / 25;
+                else if (q_avg > (double)(target + 4 * frame_bytes)) step_ns = period_ns + period_ns / 25;
                 uint64_t t_now = mono_ns();
                 if (!next || t_now > next + 4 * period_ns) next = t_now;
                 if (next > t_now) {
