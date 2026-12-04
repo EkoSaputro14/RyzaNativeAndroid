@@ -4,6 +4,14 @@
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
+#include <errno.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
+
+#ifndef LARECOMP_NO_FFMPEG
+extern volatile int g_movie_playing;
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -104,6 +112,7 @@ typedef struct {
     FILE *wav;
     uint32_t wav_bytes;
     uint32_t clip_frames, clipped;  // (the output's samples past full scale: render_frame)
+    uint32_t voice_starves;
     float peak;
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
@@ -725,7 +734,16 @@ static void render_frame(Renderer *r, float *stereo) {
             if (need > 4096) need = 4096;
             memcpy(tmp, cs->hist, sizeof cs->hist);
             int got = decode_voice(v, c, cs, tmp + HIST, need);
-            if (got < need) memset(tmp + HIST + got, 0, (need - got) * 2);
+            if (got < need) {
+                if (c == 0 && v->fmt == 2 && v->rate == 48000 && v->chans == 2 && got > 0)
+                    r->voice_starves++;
+                int rem = need - got;
+                int fade = rem < 32 ? rem : 32;
+                int16_t last = tmp[HIST + got - 1];
+                for (int k = 0; k < fade; k++)
+                    tmp[HIST + got + k] = (int16_t)((last * (fade - 1 - k)) / fade);
+                if (rem > fade) memset(tmp + HIST + got + fade, 0, (size_t)(rem - fade) * 2);
+            }
             float pos = cs->fraction;
             for (uint32_t i = 0; i < N; i++, pos += ratio) {
                 int k = (int)pos;
@@ -931,42 +949,88 @@ static void wav_header(FILE *f, uint32_t bytes) {
 
 static void *renderer_tick(void *arg) {
 #ifdef __ANDROID__
-    plat_thread_pin_background();  // (not the presenting thread's fast cores: platform.h)
+    extern void plat_thread_allow_all(void);
+    plat_thread_allow_all();
+    setpriority(PRIO_PROCESS, 0, -6);
 #endif
     Renderer *r = arg;
     float out[2 * 4096];
     uint32_t N = r->sample_count > 4096 ? 4096 : r->sample_count;
     int frame_bytes = (int)(N * 2 * sizeof(float));
+    int smp_bytes = 2 * (int)sizeof(float);
+    uint64_t period_ns = (uint64_t)N * 1000000000ull / (r->sample_rate ? r->sample_rate : 48000);
     uint64_t next = 0;
     struct timespec now;
-    int target = 4 * frame_bytes;  // queued audio to keep ahead of the device: >= 2 device periods
+    int target = 8 * frame_bytes;  // >= 40 ms minimum queued audio ahead of device pulls
     if (r->stream) {
         SDL_AudioSpec dev;
         int dev_frames = 0;
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(r->stream), &dev, &dev_frames) && dev_frames > 0) {
-            int t = (2 * dev_frames * (int)r->sample_rate / (dev.freq ? dev.freq : 48000) + (int)N) * 2 * (int)sizeof(float);
+            int t = (3 * dev_frames * (int)r->sample_rate / (dev.freq ? dev.freq : 48000) + 2 * (int)N) * smp_bytes;
             if (t > target) target = t;
             LOG("[audren] device %d Hz, %d frames/period; queue target %d samples\n", dev.freq, dev_frames,
-                target / (2 * (int)sizeof(float)));
+                target / smp_bytes);
         }
     }
     Drain drain = {0};
+    uint32_t sdl_underruns = 0;
+    int q_min = 0x7fffffff, q_max = 0;
+    uint64_t last_tick_ns = 0, max_tick_ns = 0;
+    uint32_t stat_frames = 0;
     while (!r->quit) {
         if (r->stream) {
-            drain_wait(&drain, r->stream, target, (uint64_t)N * 1000000000ull / r->sample_rate, frame_bytes, &r->quit, "audren");
+            int q = SDL_GetAudioStreamQueued(r->stream);
+            if (r->elapsed_frames > 20) {
+                if (q == 0) sdl_underruns++;
+                if (q < q_min) q_min = q;
+                if (q > q_max) q_max = q;
+            }
+            if (q >= target + 2 * frame_bytes) {
+                drain_wait(&drain, r->stream, target + frame_bytes, period_ns, frame_bytes, &r->quit, "audren");
+                next = 0;
+            } else {
+                // Keep steady ~5 ms DSP cadence (never burst 4 frames at once on 20 ms AAudio pulls)
+                uint64_t step_ns = period_ns;
+                if (q < target - 2 * frame_bytes) step_ns = period_ns / 2;
+                else if (q > target) step_ns = period_ns + period_ns / 5;
+                uint64_t t_now = mono_ns();
+                if (!next || t_now > next + 4 * period_ns) next = t_now;
+                if (next > t_now) {
+#if defined(__ANDROID__) || defined(__linux__)
+                    struct timespec ts = {(time_t)(next / 1000000000ull), (long)(next % 1000000000ull)};
+                    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR && !r->quit) {}
+#else
+                    uint64_t dt = next - t_now;
+                    struct timespec ts = {(time_t)(dt / 1000000000ull), (long)(dt % 1000000000ull)};
+                    nanosleep(&ts, NULL);
+#endif
+                }
+                next += step_ns;
+            }
         } else {
             clock_gettime(CLOCK_MONOTONIC, &now);
             uint64_t t = now.tv_sec * 1000000000ull + now.tv_nsec;
             if (!next) next = t;
             if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
-            next += (uint64_t)N * 1000000000ull / r->sample_rate;
+            next += period_ns;
         }
+        uint64_t tick_ns = mono_ns();
+        if (last_tick_ns && tick_ns > last_tick_ns) {
+            uint64_t dt = tick_ns - last_tick_ns;
+            if (dt > max_tick_ns) max_tick_ns = dt;
+        }
+        last_tick_ns = tick_ns;
         pthread_mutex_lock(&r->lock);
         if (r->state == 0) {
             render_frame(r, out);
             r->elapsed_frames++;
         } else {
             memset(out, 0, frame_bytes);
+        }
+        uint32_t starved_win = 0;
+        if (++stat_frames >= 1000) {
+            starved_win = r->voice_starves;
+            r->voice_starves = 0;
         }
         pthread_mutex_unlock(&r->lock);
         if (r->stream) { apply_gain(r->stream); SDL_PutAudioStreamData(r->stream, out, frame_bytes); }
@@ -978,6 +1042,24 @@ static void *renderer_tick(void *arg) {
         pthread_mutex_lock(&g_klock);
         kernel_signal(r->event);
         pthread_mutex_unlock(&g_klock);
+        if (stat_frames >= 1000) {
+#ifndef LARECOMP_NO_FFMPEG
+            int mp = __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED);
+#else
+            int mp = 0;
+#endif
+            if (mp > 0 || sdl_underruns > 0 || starved_win > 0) {
+                int lo = q_min == 0x7fffffff ? 0 : q_min / smp_bytes;
+                int hi = q_max / smp_bytes;
+                LOG("[audren] health 5s: sdl_underruns=%u voice_starves=%u q_smp=%d..%d target=%d max_tick=%.1fms\n",
+                    sdl_underruns, starved_win, lo, hi, target / smp_bytes, (double)max_tick_ns / 1e6);
+            }
+            stat_frames = 0;
+            sdl_underruns = 0;
+            q_min = 0x7fffffff;
+            q_max = 0;
+            max_tick_ns = 0;
+        }
     }
     return NULL;
 }

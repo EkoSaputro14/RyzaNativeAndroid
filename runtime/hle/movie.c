@@ -545,15 +545,19 @@ static void ex_fill(Extractor *e) {
     }
 
     int best_t = -1;
-    int64_t best_us = INT64_MAX;
+    int64_t best_ord = INT64_MAX;
     for (int i = 0; i < e->ntracks; i++) {
         int si = e->map[i];
         if (si < 0 || si >= 64 || !(e->selected & (1ull << si))) continue;
         if (e->q_count[i] <= 0) continue;
         int64_t us = ex_pkt_order_us(e, e->q[i][e->q_head[i]]);
-        if (best_t < 0 || us < best_us) {
+        // Give audio packets a 200 ms lead bias so KTGL's 2-block ring stays pre-buffered across video decode/upload jitter.
+        bool is_audio = e->fmt && (unsigned)si < e->fmt->nb_streams &&
+                        e->fmt->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        int64_t ord = is_audio ? (us - 200000) : us;
+        if (best_t < 0 || ord < best_ord) {
             best_t = i;
-            best_us = us;
+            best_ord = ord;
         }
     }
     if (best_t >= 0) {
